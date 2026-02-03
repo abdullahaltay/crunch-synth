@@ -163,6 +163,10 @@ class LSTMStepTracker(TrackerBase):
         self.models: Dict[str, LSTMDistributionModel] = {}
         self.is_trained: Dict[str, bool] = {}
 
+        # Normalization parameters (loaded from training checkpoints)
+        self.normalize_mean: Dict[str, float] = {}
+        self.normalize_std: Dict[str, float] = {}
+
         # Supported assets
         self.supported_assets = ["BTC", "SOL", "ETH", "XAUT", "SPYX", "NVDAX", "TSLAX", "AAPLX", "GOOGLX"]
 
@@ -203,11 +207,20 @@ class LSTMStepTracker(TrackerBase):
                         else:
                             model.load_state_dict(checkpoint)
                         self.is_trained[asset] = checkpoint.get("is_trained", True)
+
+                        # Load normalization parameters
+                        self.normalize_mean[asset] = checkpoint.get("normalize_mean", 0.0)
+                        self.normalize_std[asset] = checkpoint.get("normalize_std", 1.0)
                     else:
                         model.load_state_dict(checkpoint)
                         self.is_trained[asset] = True
+                        self.normalize_mean[asset] = 0.0
+                        self.normalize_std[asset] = 1.0
 
                     print(f"✓ Loaded model for {asset} from {model_path}")
+                    print(
+                        f"  Normalization: mean={self.normalize_mean[asset]:.6f}, std={self.normalize_std[asset]:.6f}"
+                    )
                 except Exception as e:
                     print(f"✗ Failed to load model for {asset}: {e}")
                     self.is_trained[asset] = False
@@ -225,6 +238,13 @@ class LSTMStepTracker(TrackerBase):
 
         This method is called automatically by TrackerBase.predict_all()
         for each step resolution requested by the game.
+
+        The model internally works with LOG RETURNS for scale-invariant predictions:
+            L = ln(P_t / P_{t-k}) ~ N(μ_L, σ_L²)
+
+        Before output, log-space parameters are converted to absolute returns:
+            μ_abs = P_{t-k} × (e^{μ_L + σ_L²/2} - 1)
+            σ_abs = P_{t-k} × e^{μ_L + σ_L²/2} × √(e^{σ_L²} - 1)
 
         Args:
             asset: Asset identifier (e.g., 'BTC', 'SOL', 'ETH')
@@ -255,27 +275,37 @@ class LSTMStepTracker(TrackerBase):
             return []
 
         past_times, past_prices = zip(*price_points)
+        past_prices = np.array(past_prices)
 
-        # Compute historical incremental returns (price differences)
-        returns = np.diff(past_prices)
+        # Get the last known price for log-to-absolute conversion
+        last_price = float(past_prices[-1])
 
-        if len(returns) == 0:
+        if last_price <= 0:
             return []
 
-        # Estimate drift (mean return) and volatility (std dev of returns)
-        mu = float(np.mean(returns))
-        sigma = float(np.std(returns))
+        # Compute LOG RETURNS: ln(P_t / P_{t-1})
+        # This makes all assets (BTC, XAUT, etc.) scale-invariant
+        valid_mask = past_prices[:-1] > 0
+        log_returns = np.log(past_prices[1:][valid_mask] / past_prices[:-1][valid_mask])
+        log_returns = log_returns[np.isfinite(log_returns)]
 
-        if sigma <= 0:
-            sigma = 1e-6
+        if len(log_returns) == 0:
+            return []
+
+        # Estimate log-space parameters: μ_L and σ_L
+        mu_L = float(np.mean(log_returns))
+        sigma_L = float(np.std(log_returns))
+
+        if sigma_L <= 0:
+            sigma_L = 1e-6
 
         # Try LSTM prediction if model is trained and enough data available
-        lstm_mu, lstm_sigma = self._predict_with_lstm(asset, returns)
+        lstm_mu_L, lstm_sigma_L = self._predict_with_lstm(asset, log_returns)
 
-        if lstm_mu is not None and lstm_sigma is not None:
-            # Use LSTM predictions
-            mu = lstm_mu
-            sigma = lstm_sigma
+        if lstm_mu_L is not None and lstm_sigma_L is not None:
+            # Use LSTM predictions (in log-space)
+            mu_L = lstm_mu_L
+            sigma_L = lstm_sigma_L
 
         # Number of prediction segments
         num_segments = horizon // step
@@ -287,17 +317,27 @@ class LSTMStepTracker(TrackerBase):
         # - The returned objects must strictly follow the density_pdf specification.
         # - Each entry corresponds to the return between t + (k−1)·step and t + k·step.
         #
-        # We use a single-component Gaussian mixture:
-        #   r_{t,k} ~ N( (step / resolution) · μ , sqrt(step / resolution) · σ )
+        # Log returns scale with time:
+        #   - Mean scales linearly: μ_L_scaled = scale_factor × μ_L
+        #   - Variance scales linearly: σ²_L_scaled = scale_factor × σ²_L
         #
-        # where μ and σ are estimated from historical returns or LSTM predictions.
+        # Then convert to absolute returns using lognormal properties.
 
         distributions = []
         for k in range(1, num_segments + 1):
-            # Scale parameters for the step size
+            # Scale log-space parameters for the step size
             scale_factor = step / self.resolution
-            scaled_mu = scale_factor * mu
-            scaled_sigma = np.sqrt(scale_factor) * sigma
+            mu_L_scaled = scale_factor * mu_L
+            sigma_L_scaled = np.sqrt(scale_factor) * sigma_L
+
+            # Convert log-space parameters to absolute return parameters
+            # Using lognormal distribution properties:
+            # If L ~ N(μ_L, σ_L²), then:
+            #   E[P_t - P_{t-k}] = P_{t-k} × (e^{μ_L + σ_L²/2} - 1)
+            #   Std[P_t - P_{t-k}] = P_{t-k} × e^{μ_L + σ_L²/2} × √(e^{σ_L²} - 1)
+            exp_term = np.exp(mu_L_scaled + (sigma_L_scaled**2) / 2)
+            mu_abs = last_price * (exp_term - 1)
+            sigma_abs = last_price * exp_term * np.sqrt(np.exp(sigma_L_scaled**2) - 1)
 
             distributions.append(
                 {
@@ -308,7 +348,7 @@ class LSTMStepTracker(TrackerBase):
                             "density": {
                                 "type": "builtin",
                                 "name": "norm",
-                                "params": {"loc": float(scaled_mu), "scale": float(max(scaled_sigma, 1e-6))},
+                                "params": {"loc": float(mu_abs), "scale": float(max(sigma_abs, 1e-6))},
                             },
                             "weight": 1,
                         }
@@ -318,42 +358,65 @@ class LSTMStepTracker(TrackerBase):
 
         return distributions
 
-    def _predict_with_lstm(self, asset: str, returns: np.ndarray) -> tuple:
+    def _predict_with_lstm(self, asset: str, log_returns: np.ndarray) -> tuple:
         """
-        Use LSTM model to predict distribution parameters.
+        Use LSTM model to predict log-space distribution parameters.
+
+        The model was trained on NORMALIZED log returns:
+            normalized = (log_returns - mean) / std
+
+        This method normalizes input, gets predictions in normalized space,
+        then denormalizes the output back to log-return space.
 
         Args:
             asset: Asset identifier
-            returns: Array of historical returns
+            log_returns: Array of historical LOG returns (not normalized)
 
         Returns:
-            Tuple of (mu, sigma) or (None, None) if prediction fails
+            Tuple of (mu_L, sigma_L) in log-return space, or (None, None) if fails
         """
         # Check if we have a trained model for this asset
         if asset not in self.models or not self.is_trained.get(asset, False):
             return None, None
 
         # Check if we have enough data
-        if len(returns) < self.sequence_length:
+        if len(log_returns) < self.sequence_length:
             return None, None
 
         model = self.models[asset]
 
+        # Get normalization parameters
+        norm_mean = self.normalize_mean.get(asset, 0.0)
+        norm_std = self.normalize_std.get(asset, 1.0)
+
+        if norm_std < 1e-10:
+            norm_std = 1e-10
+
+        # Normalize input log returns (same as training)
+        normalized_returns = (log_returns - norm_mean) / norm_std
+
         # Prepare input sequence
-        input_seq = returns[-self.sequence_length :]
+        input_seq = normalized_returns[-self.sequence_length :]
         input_tensor = torch.FloatTensor(input_seq).reshape(1, self.sequence_length, 1).to(DEVICE)
 
         try:
             with torch.no_grad():
-                mu_tensor, sigma_tensor = model(input_tensor)
-                mu = float(mu_tensor.cpu().numpy())
-                sigma = float(sigma_tensor.cpu().numpy())
+                mu_norm, sigma_norm = model(input_tensor)
+                mu_norm = float(mu_norm.cpu().numpy())
+                sigma_norm = float(sigma_norm.cpu().numpy())
 
             # Validate outputs
-            if not np.isfinite(mu) or not np.isfinite(sigma) or sigma <= 0:
+            if not np.isfinite(mu_norm) or not np.isfinite(sigma_norm) or sigma_norm <= 0:
                 return None, None
 
-            return mu, sigma
+            # Denormalize: convert from normalized space back to log-return space
+            # If normalized ~ N(mu_norm, sigma_norm²), then:
+            #   log_return = normalized * norm_std + norm_mean
+            #   log_return ~ N(mu_norm * norm_std + norm_mean, (sigma_norm * norm_std)²)
+            mu_L = mu_norm * norm_std + norm_mean
+            sigma_L = sigma_norm * norm_std
+
+            return mu_L, sigma_L
 
         except Exception as e:
             print(f"LSTM prediction error for {asset}: {e}")
@@ -369,12 +432,12 @@ class GaussianStepTracker(TrackerBase):
     """
     A simple baseline tracker that models future incremental returns as Gaussian-distributed.
 
-    For each forecast step, the tracker returns a normal distribution:
-        r_{t,step} ~ N(a · mu, √a · sigma)
-    where:
-        - mu = mean historical return
-        - sigma = std historical return
-        - a = (step / 300) represents the ratio of the forecast step to 5-minute interval
+    Uses LOG RETURNS internally for scale-invariant predictions:
+        L = ln(P_t / P_{t-k}) ~ N(μ_L, σ_L²)
+
+    Converts to absolute returns before output:
+        μ_abs = P_{t-k} × (e^{μ_L + σ_L²/2} - 1)
+        σ_abs = P_{t-k} × e^{μ_L + σ_L²/2} × √(e^{σ_L²} - 1)
 
     This is useful as a baseline comparison for more sophisticated models.
     """
@@ -402,24 +465,42 @@ class GaussianStepTracker(TrackerBase):
             return []
 
         past_times, past_prices = zip(*price_points)
+        past_prices = np.array(past_prices)
 
-        # Compute historical incremental returns
-        returns = np.diff(past_prices)
+        # Get last price for log-to-absolute conversion
+        last_price = float(past_prices[-1])
 
-        # Estimate drift and volatility
-        mu = float(np.mean(returns))
-        sigma = float(np.std(returns))
-
-        if sigma <= 0:
+        if last_price <= 0:
             return []
+
+        # Compute LOG RETURNS
+        valid_mask = past_prices[:-1] > 0
+        log_returns = np.log(past_prices[1:][valid_mask] / past_prices[:-1][valid_mask])
+        log_returns = log_returns[np.isfinite(log_returns)]
+
+        if len(log_returns) == 0:
+            return []
+
+        # Estimate log-space parameters
+        mu_L = float(np.mean(log_returns))
+        sigma_L = float(np.std(log_returns))
+
+        if sigma_L <= 0:
+            sigma_L = 1e-6
 
         num_segments = horizon // step
 
         distributions = []
         for k in range(1, num_segments + 1):
+            # Scale log-space parameters
             scale_factor = step / self.resolution
-            scaled_mu = float(scale_factor * mu)
-            scaled_sigma = float(np.sqrt(scale_factor) * sigma)
+            mu_L_scaled = scale_factor * mu_L
+            sigma_L_scaled = np.sqrt(scale_factor) * sigma_L
+
+            # Convert to absolute returns
+            exp_term = np.exp(mu_L_scaled + (sigma_L_scaled**2) / 2)
+            mu_abs = last_price * (exp_term - 1)
+            sigma_abs = last_price * exp_term * np.sqrt(np.exp(sigma_L_scaled**2) - 1)
 
             distributions.append(
                 {
@@ -430,7 +511,7 @@ class GaussianStepTracker(TrackerBase):
                             "density": {
                                 "type": "builtin",
                                 "name": "norm",
-                                "params": {"loc": scaled_mu, "scale": max(scaled_sigma, 1e-6)},
+                                "params": {"loc": float(mu_abs), "scale": float(max(sigma_abs, 1e-6))},
                             },
                             "weight": 1,
                         }

@@ -3,9 +3,10 @@
 Local training script for LSTM Mixture Density Network models.
 
 This script trains LSTM models for each asset and saves them to resources/ folder.
+Uses LOG RETURNS with normalization for scale-invariant training.
 
 Usage:
-    python train_local.py
+    python train.py
 """
 
 from pathlib import Path
@@ -29,21 +30,26 @@ def create_sequences(data: np.ndarray, seq_length: int = 48):
 
 
 def train_lstm_model(
-    returns: np.ndarray,
+    log_returns: np.ndarray,
     asset: str,
     seq_length: int = 48,
     hidden_size: int = 64,
     num_layers: int = 2,
     epochs: int = 100,
     batch_size: int = 32,
-    learning_rate: float = 0.001,
+    learning_rate: float = 0.0005,
     save_dir: str = "resources",
 ):
     """
-    Train LSTM model for a single asset.
+    Train LSTM model for a single asset using normalized log returns.
+
+    The model is trained on normalized log returns:
+        normalized = (log_returns - mean) / std
+    
+    Normalization parameters are saved with the model for inference.
 
     Args:
-        returns: Array of historical returns
+        log_returns: Array of log returns (not normalized)
         asset: Asset identifier
         seq_length: Sequence length for LSTM
         hidden_size: LSTM hidden size
@@ -57,8 +63,21 @@ def train_lstm_model(
     print(f"Training LSTM model for {asset}")
     print(f"{'=' * 50}")
 
+    # Compute normalization parameters
+    normalize_mean = float(np.mean(log_returns))
+    normalize_std = float(np.std(log_returns))
+    
+    # Avoid division by zero
+    if normalize_std < 1e-10:
+        normalize_std = 1e-10
+    
+    print(f"Log returns stats: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
+    
+    # Normalize log returns for training
+    normalized_returns = (log_returns - normalize_mean) / normalize_std
+
     # Create sequences
-    X, y = create_sequences(returns, seq_length)
+    X, y = create_sequences(normalized_returns, seq_length)
     print(f"Created {len(X)} sequences of length {seq_length}")
 
     # Convert to tensors
@@ -77,15 +96,18 @@ def train_lstm_model(
     ).to(DEVICE)
 
     # Loss function: Gaussian Negative Log-Likelihood (NLL)
-    # PyTorch's built-in GaussianNLLLoss is more numerically stable
     gaussian_nll_loss = torch.nn.GaussianNLLLoss(reduction="mean")
 
-    # Optimizer
+    # Optimizer with lower learning rate for stability
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6
+    )
 
     # Training loop
     best_loss = float("inf")
+    best_model_state = None
+    
     for epoch in range(epochs):
         model.train()
         total_loss = 0
@@ -96,7 +118,8 @@ def train_lstm_model(
             # GaussianNLLLoss expects: input (mu), target, var (sigma^2)
             loss = gaussian_nll_loss(mu, batch_y, sigma**2)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            # Tighter gradient clipping for stability
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
             optimizer.step()
             total_loss += loss.item()
 
@@ -105,11 +128,18 @@ def train_lstm_model(
 
         if avg_loss < best_loss:
             best_loss = avg_loss
+            best_model_state = model.state_dict().copy()
 
         if (epoch + 1) % 10 == 0:
-            print(f"Epoch {epoch + 1}/{epochs}, Loss: {avg_loss:.6f}")
+            current_lr = optimizer.param_groups[0]['lr']
+            print(f"Epoch {epoch + 1}/{epochs}, Loss: {avg_loss:.6f}, LR: {current_lr:.6f}")
 
-    # Save model
+    # Restore best model
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+        print(f"Restored best model with loss: {best_loss:.6f}")
+
+    # Save model with normalization parameters
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
     model_path = save_path / f"lstm_{asset}.pt"
@@ -121,10 +151,14 @@ def train_lstm_model(
             "hidden_size": hidden_size,
             "num_layers": num_layers,
             "seq_length": seq_length,
+            # Normalization parameters for inference
+            "normalize_mean": normalize_mean,
+            "normalize_std": normalize_std,
         },
         model_path,
     )
     print(f"✓ Model saved to {model_path}")
+    print(f"  Normalization: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
 
     return model
 
@@ -162,17 +196,28 @@ def main():
                 continue
             prices = X_train[numeric_cols[0]].values
 
-        # Calculate returns
+        # Calculate log returns for scale-invariant training
+        # Log returns: ln(P_t / P_{t-1}) ~ N(μ_L, σ_L²)
+        # This makes XAUT and BTC appear on the same scale to the model
         prices_arr = np.asarray(prices, dtype=np.float64)
-        returns = np.diff(prices_arr)
-        returns = returns[~np.isnan(returns)]
 
-        if len(returns) < 100:
-            print(f"⚠ Not enough data for {asset} ({len(returns)} points), skipping...")
+        # Filter out zeros and negative values before log
+        valid_mask = prices_arr > 0
+        prices_arr = prices_arr[valid_mask]
+
+        if len(prices_arr) < 2:
+            print(f"⚠ Not enough valid prices for {asset}, skipping...")
             continue
 
-        # Train model
-        train_lstm_model(returns, asset, save_dir="resources")
+        log_returns = np.log(prices_arr[1:] / prices_arr[:-1])
+        log_returns = log_returns[~np.isnan(log_returns) & np.isfinite(log_returns)]
+
+        if len(log_returns) < 100:
+            print(f"⚠ Not enough data for {asset} ({len(log_returns)} points), skipping...")
+            continue
+
+        # Train model with log returns (will be normalized internally)
+        train_lstm_model(log_returns, asset, save_dir="resources")
 
     print("\n" + "=" * 50)
     print("✅ All models trained and saved to resources/ folder!")
