@@ -475,19 +475,26 @@ class CEEMDANFeatureExtractor:
 
 class GARCHLSTMModel(nn.Module):
     """
-    GARCH-Enhanced Multi-Horizon LSTM model.
+    GARCH-CEEMDAN Enhanced Multi-Horizon LSTM model.
 
     Architecture:
-    1. GARCH layer computes conditional volatility from returns
-    2. LSTM receives [returns, volatility] as 2D input features
-    3. Multi-horizon output heads predict (μ, σ) for each forecast horizon
+    1. Input: Either raw returns OR pre-computed IMFs
+    2. If use_ceemdan: IMFs are expected as input (6 features)
+    3. GARCH layer computes conditional volatility from RAW returns
+    4. LSTM receives [imf1, ..., imf6, normalized_volatility] as 7D input
+    5. Multi-horizon output heads predict (μ, σ, ν) for each forecast horizon
 
-    The GARCH component captures volatility clustering (heteroskedasticity),
-    while LSTM captures temporal patterns in both returns and volatility.
+    The CEEMDAN decomposition provides:
+    - IMF1-2: High-frequency noise/microstructure
+    - IMF3-4: Medium-frequency cycles (intraday patterns)
+    - IMF5-6: Low-frequency trend
+
+    The GARCH component captures volatility clustering independently.
 
     For H horizons, outputs:
         - mu: (batch, H) - mean for each horizon
         - sigma: (batch, H) - std for each horizon
+        - nu: (batch, H) - Student-t degrees of freedom (if return_nu=True)
     """
 
     def __init__(
@@ -497,6 +504,10 @@ class GARCHLSTMModel(nn.Module):
         dropout: float = 0.2,
         num_horizons: int = DEFAULT_NUM_HORIZONS,
         use_cross_attention: bool = False,
+        norm_mean: float = 0.0,
+        norm_std: float = 1.0,
+        use_ceemdan: bool = False,
+        num_imfs: int = 6,
     ):
         super().__init__()
 
@@ -504,13 +515,24 @@ class GARCHLSTMModel(nn.Module):
         self.num_layers = num_layers
         self.num_horizons = num_horizons
         self.use_cross_attention = use_cross_attention
+        self.use_ceemdan = use_ceemdan
+        self.num_imfs = num_imfs
 
-        # GARCH layer for volatility extraction
+        # Normalization parameters (for denormalizing input before GARCH)
+        self.register_buffer("norm_mean", torch.tensor(norm_mean, dtype=torch.float32))
+        self.register_buffer("norm_std", torch.tensor(norm_std, dtype=torch.float32))
+
+        # GARCH layer for volatility extraction (operates on RAW returns)
         self.garch = GARCHLayer()
 
-        # LSTM with 2D input: [return, volatility]
+        # Input size depends on whether CEEMDAN is used
+        # With CEEMDAN: 6 IMFs + 1 volatility = 7
+        # Without CEEMDAN: 1 return + 1 volatility = 2
+        input_size = num_imfs + 1 if use_ceemdan else 2
+
+        # LSTM with variable input size
         self.lstm = nn.LSTM(
-            input_size=2,  # returns + GARCH volatility
+            input_size=input_size,
             hidden_size=hidden_size,
             num_layers=num_layers,
             batch_first=True,
@@ -548,30 +570,69 @@ class GARCHLSTMModel(nn.Module):
             elif "bias" in name:
                 param.data.fill_(0)
 
-    def forward(self, returns: torch.Tensor, return_nu: bool = False):
+    def forward(self, x: torch.Tensor, return_nu: bool = False, raw_returns: torch.Tensor = None):
         """
         Forward pass through the network.
 
         Args:
-            returns: Input tensor of shape (batch, seq_len) - log returns
+            x: Input tensor - either:
+               - (batch, seq_len) normalized returns if use_ceemdan=False
+               - (batch, seq_len, num_imfs) IMF features if use_ceemdan=True
             return_nu: If True, also return Student-t degrees of freedom
+            raw_returns: Optional (batch, seq_len) raw returns for GARCH.
+                        If None and use_ceemdan=True, sum of IMFs is used.
 
         Returns:
             Tuple of (mu, sigma) or (mu, sigma, nu) tensors, each of shape (batch, num_horizons)
         """
-        # Get GARCH volatility
-        volatility = self.garch.get_volatility(returns)  # (batch, seq_len)
+        if self.use_ceemdan:
+            # x is (batch, seq_len, num_imfs) - IMF features
+            imfs = x  # (batch, seq_len, 6)
 
-        # Stack features: [returns, volatility]
-        features = torch.stack([returns, volatility], dim=-1)  # (batch, seq_len, 2)
+            # Reconstruct returns from IMFs for GARCH (sum of all IMFs ≈ original signal)
+            if raw_returns is None:
+                reconstructed_returns = imfs.sum(dim=-1)  # (batch, seq_len)
+            else:
+                reconstructed_returns = raw_returns
+
+            # Denormalize for GARCH
+            raw_returns_for_garch = reconstructed_returns * self.norm_std + self.norm_mean
+
+            # Get GARCH volatility from raw returns
+            raw_volatility = self.garch.get_volatility(raw_returns_for_garch)  # (batch, seq_len)
+
+            # Normalize volatility (log transform + standardize)
+            log_volatility = torch.log(raw_volatility + 1e-8)
+            vol_mean = log_volatility.mean()
+            vol_std = log_volatility.std() + 1e-8
+            normalized_volatility = (log_volatility - vol_mean) / vol_std
+
+            # Stack features: [imf1, ..., imf6, normalized_volatility]
+            features = torch.cat([imfs, normalized_volatility.unsqueeze(-1)], dim=-1)  # (batch, seq_len, 7)
+        else:
+            # x is (batch, seq_len) - normalized returns (legacy mode)
+            returns = x
+
+            # Denormalize returns for GARCH
+            raw_returns_for_garch = returns * self.norm_std + self.norm_mean
+
+            # Get GARCH volatility from RAW returns
+            raw_volatility = self.garch.get_volatility(raw_returns_for_garch)  # (batch, seq_len)
+
+            # Normalize volatility for LSTM (log transform + standardize)
+            log_volatility = torch.log(raw_volatility + 1e-8)
+            vol_mean = log_volatility.mean()
+            vol_std = log_volatility.std() + 1e-8
+            normalized_volatility = (log_volatility - vol_mean) / vol_std
+
+            # Stack features: [normalized_returns, normalized_volatility]
+            features = torch.stack([returns, normalized_volatility], dim=-1)  # (batch, seq_len, 2)
 
         # LSTM forward pass
         lstm_out, (h_n, c_n) = self.lstm(features)
         last_hidden = lstm_out[:, -1, :]
 
         # Optional Cross-Asset Attention (applied during inference if enabled)
-        # Note: During training, cross_attention cache is updated per asset
-        # This is primarily useful at inference time when cache is populated
         if self.cross_attention is not None and hasattr(self, "_current_asset"):
             last_hidden = self.cross_attention(last_hidden, self._current_asset)
 
@@ -583,10 +644,12 @@ class GARCHLSTMModel(nn.Module):
         sigma = torch.nn.functional.softplus(log_sigma) + 1e-6
 
         if return_nu:
-            # Student-t degrees of freedom: nu > 2 for defined variance
-            # Use softplus + 2.01 to ensure nu > 2
+            # Student-t degrees of freedom: nu must be in (2, 30] for stability
+            # - nu <= 2: variance is undefined (infinite)
+            # - nu > 30: effectively Gaussian, loses fat-tail benefit
+            # Using softplus for smooth gradient + clamp for hard bounds
             log_nu = self.fc_log_nu(last_hidden)
-            nu = torch.nn.functional.softplus(log_nu) + 2.01
+            nu = torch.clamp(torch.nn.functional.softplus(log_nu) + 2.1, min=2.1, max=30.0)
             return mu, sigma, nu
 
         return mu, sigma
@@ -728,9 +791,11 @@ class LSTMDistributionModel(nn.Module):
         sigma = torch.nn.functional.softplus(log_sigma) + 1e-6
 
         if return_nu:
-            # Student-t degrees of freedom: nu > 2 for defined variance
+            # Student-t degrees of freedom: nu must be in (2, 30] for stability
+            # - nu <= 2: variance is undefined (infinite)
+            # - nu > 30: effectively Gaussian, loses fat-tail benefit
             log_nu = self.fc_log_nu(last_hidden)
-            nu = torch.nn.functional.softplus(log_nu) + 2.01
+            nu = torch.clamp(torch.nn.functional.softplus(log_nu) + 2.1, min=2.1, max=30.0)
             return mu, sigma, nu
 
         return mu, sigma
@@ -857,14 +922,26 @@ class LSTMStepTracker(TrackerBase):
                         if "fc_mu.weight" in state_dict:
                             saved_horizons = state_dict["fc_mu.weight"].shape[0]
 
+                        # Get normalization parameters for GARCH model
+                        norm_mean = checkpoint.get("normalize_mean", 0.0)
+                        norm_std = checkpoint.get("normalize_std", 1.0)
+
+                        # Get CEEMDAN parameters
+                        use_ceemdan = checkpoint.get("use_ceemdan", False)
+                        num_imfs = checkpoint.get("num_imfs", 6)
+
                         # Create appropriate model based on type
-                        if model_type == "garch_lstm":
+                        if model_type in ("garch_lstm", "garch_ceemdan_lstm"):
                             model = GARCHLSTMModel(
                                 hidden_size=saved_hidden,
                                 num_layers=saved_layers,
                                 num_horizons=saved_horizons,
+                                norm_mean=norm_mean,
+                                norm_std=norm_std,
+                                use_ceemdan=use_ceemdan,
+                                num_imfs=num_imfs,
                             ).to(DEVICE)
-                            self.model_types[asset] = "garch_lstm"
+                            self.model_types[asset] = model_type
                         else:
                             model = LSTMDistributionModel(
                                 input_size=1,
@@ -882,6 +959,17 @@ class LSTMStepTracker(TrackerBase):
                         self.normalize_mean[asset] = checkpoint.get("normalize_mean", 0.0)
                         self.normalize_std[asset] = checkpoint.get("normalize_std", 1.0)
 
+                        # Load CEEMDAN IMF normalization parameters
+                        if use_ceemdan:
+                            self._imf_means = getattr(self, "_imf_means", {})
+                            self._imf_stds = getattr(self, "_imf_stds", {})
+                            self._imf_means[asset] = np.array(checkpoint.get("imf_means", [0.0] * num_imfs))
+                            self._imf_stds[asset] = np.array(checkpoint.get("imf_stds", [1.0] * num_imfs))
+                            self._use_ceemdan = getattr(self, "_use_ceemdan", {})
+                            self._use_ceemdan[asset] = True
+                            self._num_imfs = getattr(self, "_num_imfs", {})
+                            self._num_imfs[asset] = num_imfs
+
                         # Store actual model horizons for this asset
                         self._model_horizons = getattr(self, "_model_horizons", {})
                         self._model_horizons[asset] = saved_horizons
@@ -890,9 +978,11 @@ class LSTMStepTracker(TrackerBase):
                         print(
                             f"  Normalization: mean={self.normalize_mean[asset]:.6f}, std={self.normalize_std[asset]:.6f}"
                         )
+                        if use_ceemdan:
+                            print(f"  CEEMDAN: {num_imfs} IMFs")
 
                         # Print GARCH params if available
-                        if model_type == "garch_lstm" and hasattr(model, "garch"):
+                        if model_type in ("garch_lstm", "garch_ceemdan_lstm") and hasattr(model, "garch"):
                             omega = float(model.garch.omega.detach().cpu())
                             alpha = float(model.garch.alpha.detach().cpu())
                             beta = float(model.garch.beta.detach().cpu())
@@ -1165,20 +1255,46 @@ class LSTMStepTracker(TrackerBase):
         if norm_std < 1e-10:
             norm_std = 1e-10
 
-        # Normalize input log returns (same as training)
-        normalized_returns = (log_returns - norm_mean) / norm_std
-
-        # Prepare input sequence - shape depends on model type
-        input_seq = normalized_returns[-self.sequence_length :]
-
         model_type = self.model_types.get(asset, "lstm")
 
-        if model_type == "garch_lstm":
-            # GARCH-LSTM expects (batch, seq_len) without last dimension
-            input_tensor = torch.FloatTensor(input_seq).reshape(1, self.sequence_length).to(DEVICE)
-        else:
-            # Legacy LSTM expects (batch, seq_len, 1)
-            input_tensor = torch.FloatTensor(input_seq).reshape(1, self.sequence_length, 1).to(DEVICE)
+        # Check if this model uses CEEMDAN
+        use_ceemdan = getattr(self, "_use_ceemdan", {}).get(asset, False)
+        input_tensor = None  # Will be set below
+
+        if use_ceemdan and model_type == "garch_ceemdan_lstm":
+            # CEEMDAN mode: decompose returns into IMFs
+            num_imfs = getattr(self, "_num_imfs", {}).get(asset, 6)
+            imf_means = getattr(self, "_imf_means", {}).get(asset, np.zeros(num_imfs))
+            # Note: imf_stds is stored for reference but NOT used for normalization
+            # We use global norm_std for all IMFs to preserve relative importance
+
+            # Decompose log returns into IMFs (causal, no look-ahead)
+            ceemdan = CEEMDANFeatureExtractor(max_imfs=num_imfs, device=str(DEVICE))
+            imfs = ceemdan.decompose(log_returns)  # (N, num_imfs)
+
+            if imfs.shape[0] < self.sequence_length or imfs.shape[1] < num_imfs:
+                # Fallback to non-CEEMDAN mode
+                use_ceemdan = False
+            else:
+                # GLOBAL normalization: center each IMF, scale ALL by global norm_std
+                # This preserves relative importance of different frequency bands
+                normalized_imfs = (imfs - imf_means) / norm_std
+
+                # Prepare input sequence: (batch, seq_len, num_imfs)
+                input_seq = normalized_imfs[-self.sequence_length :]
+                input_tensor = torch.FloatTensor(input_seq).unsqueeze(0).to(DEVICE)  # (1, seq_len, num_imfs)
+
+        if not use_ceemdan:
+            # Legacy mode: normalized returns
+            normalized_returns = (log_returns - norm_mean) / norm_std
+            input_seq = normalized_returns[-self.sequence_length :]
+
+            if model_type in ("garch_lstm", "garch_ceemdan_lstm"):
+                # GARCH-LSTM expects (batch, seq_len) without last dimension
+                input_tensor = torch.FloatTensor(input_seq).reshape(1, self.sequence_length).to(DEVICE)
+            else:
+                # Legacy LSTM expects (batch, seq_len, 1)
+                input_tensor = torch.FloatTensor(input_seq).reshape(1, self.sequence_length, 1).to(DEVICE)
 
         try:
             with torch.no_grad():

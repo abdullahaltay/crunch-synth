@@ -166,27 +166,116 @@ def create_multi_horizon_sequences(data: np.ndarray, seq_length: int = 48, num_h
     For each sequence, we predict the next `num_horizons` values simultaneously.
 
     Args:
-        data: Input time series (normalized log returns)
+        data: Input time series (normalized log returns) - shape (N,) or (N, features)
         seq_length: Length of input sequence
         num_horizons: Number of future steps to predict
 
     Returns:
-        X: Input sequences of shape (N, seq_length)
+        X: Input sequences of shape (N, seq_length) or (N, seq_length, features)
         y: Target values of shape (N, num_horizons)
     """
     X, y = [], []
-    for i in range(len(data) - seq_length - num_horizons + 1):
-        X.append(data[i : i + seq_length])
-        # Multi-horizon targets: next `num_horizons` values
-        y.append(data[i + seq_length : i + seq_length + num_horizons])
+
+    if data.ndim == 1:
+        # 1D data: normalized returns
+        for i in range(len(data) - seq_length - num_horizons + 1):
+            X.append(data[i : i + seq_length])
+            y.append(data[i + seq_length : i + seq_length + num_horizons])
+    else:
+        # 2D data: (N, features) - e.g., IMFs
+        # Target is still 1D (sum of IMFs = original returns)
+        returns_1d = data.sum(axis=1)  # Reconstruct returns from IMFs
+        for i in range(len(data) - seq_length - num_horizons + 1):
+            X.append(data[i : i + seq_length])  # (seq_length, features)
+            y.append(returns_1d[i + seq_length : i + seq_length + num_horizons])
+
     return np.array(X), np.array(y)
+
+
+def create_ceemdan_sequences(
+    log_returns: np.ndarray, seq_length: int = 48, num_horizons: int = 24, num_imfs: int = 6
+) -> tuple:
+    """
+    Create sequences from CEEMDAN-decomposed log returns.
+
+    This function:
+    1. Decomposes log returns into IMFs using causal CEEMDAN
+    2. Normalizes IMFs using GLOBAL std (preserves relative importance)
+    3. Creates sequences for training
+
+    Why global normalization?
+    - IMF1 (high-freq) typically has std ~0.01
+    - IMF6 (trend) typically has std ~0.001
+    - Independent normalization would make them appear equally important
+    - Global normalization preserves this 10x difference for LSTM to learn
+
+    Args:
+        log_returns: Raw log returns (not normalized)
+        seq_length: LSTM sequence length
+        num_horizons: Number of forecast horizons
+        num_imfs: Number of IMFs to extract
+
+    Returns:
+        X: IMF sequences (N, seq_length, num_imfs)
+        y: Target returns (N, num_horizons) - normalized
+        normalize_mean: Mean of original log returns
+        normalize_std: Std of original log returns (used for all IMFs)
+        imf_means: Mean of each IMF (num_imfs,) - for centering only
+        imf_stds: Original std of each IMF (num_imfs,) - for reference/logging
+    """
+    # Compute global normalization parameters (for targets and all IMFs)
+    normalize_mean = float(np.mean(log_returns))
+    normalize_std = float(np.std(log_returns))
+    if normalize_std < 1e-10:
+        normalize_std = 1e-10
+
+    # CEEMDAN decomposition (causal, no look-ahead)
+    extractor = CEEMDANFeatureExtractor(
+        max_imfs=num_imfs,
+        n_ensembles=50,
+        noise_std=0.2,
+        device=str(DEVICE),
+    )
+
+    # decompose returns (N, num_imfs)
+    imfs = extractor.decompose(log_returns)  # (N, num_imfs)
+
+    if imfs.shape[0] == 0 or imfs.shape[1] < num_imfs:
+        # Fallback: pad with zeros if decomposition fails
+        imfs = np.zeros((len(log_returns), num_imfs), dtype=np.float32)
+        imfs[:, 0] = log_returns  # Put all signal in first IMF
+
+    # Compute per-IMF means for centering (but NOT per-IMF stds for scaling)
+    imf_means = np.mean(imfs, axis=0)  # (num_imfs,)
+    imf_stds = np.std(imfs, axis=0)  # (num_imfs,) - for logging only
+
+    # GLOBAL normalization: center each IMF, but scale ALL by global_std
+    # This preserves relative importance: high-amplitude IMFs remain larger
+    normalized_imfs = (imfs - imf_means) / normalize_std  # (N, num_imfs)
+
+    # Create sequences
+    X, y = [], []
+    normalized_returns = (log_returns - normalize_mean) / normalize_std
+
+    for i in range(len(normalized_imfs) - seq_length - num_horizons + 1):
+        X.append(normalized_imfs[i : i + seq_length])  # (seq_length, num_imfs)
+        y.append(normalized_returns[i + seq_length : i + seq_length + num_horizons])
+
+    return (
+        np.array(X, dtype=np.float32),  # (N, seq_length, num_imfs)
+        np.array(y, dtype=np.float32),  # (N, num_horizons)
+        normalize_mean,
+        normalize_std,
+        imf_means,
+        imf_stds,  # Original stds for logging (not used in normalization)
+    )
 
 
 def train_lstm_model(
     log_returns: np.ndarray,
     asset: str,
     seq_length: int = 48,
-    hidden_size: int = 64,
+    hidden_size: int = 128,
     num_layers: int = 2,
     num_horizons: int = DEFAULT_NUM_HORIZONS,
     epochs: int = 100,
@@ -194,18 +283,22 @@ def train_lstm_model(
     learning_rate: float = 0.0005,
     save_dir: str = "resources",
     use_garch: bool = True,
+    use_ceemdan: bool = True,
+    num_imfs: int = 6,
 ):
     """
-    Train GARCH-Enhanced Multi-Horizon LSTM model for a single asset.
+    Train GARCH-CEEMDAN Enhanced Multi-Horizon LSTM model for a single asset.
 
-    The model is trained on normalized log returns:
-        normalized = (log_returns - mean) / std
+    With use_ceemdan=True:
+        - Input: 6 IMFs from CEEMDAN decomposition + 1 GARCH volatility = 7 features
+        - LSTM learns patterns from frequency-decomposed signal
+        - GARCH captures volatility clustering from raw returns
 
-    With use_garch=True, the model also learns GARCH volatility parameters.
+    With use_ceemdan=False:
+        - Input: normalized returns + GARCH volatility = 2 features
+        - Legacy mode
 
-    Multi-Horizon: Model predicts (μ, σ) for each of the next `num_horizons` steps.
-
-    Normalization parameters are saved with the model for inference.
+    Multi-Horizon: Model predicts (μ, σ, ν) for each of the next `num_horizons` steps.
 
     Args:
         log_returns: Array of log returns (not normalized)
@@ -219,29 +312,38 @@ def train_lstm_model(
         learning_rate: Learning rate
         save_dir: Directory to save model
         use_garch: Whether to use GARCH-enhanced model
+        use_ceemdan: Whether to use CEEMDAN preprocessing
+        num_imfs: Number of IMFs to extract (if use_ceemdan=True)
     """
-    model_type = "GARCH-LSTM" if use_garch else "LSTM"
+    model_type = "GARCH-CEEMDAN-LSTM" if (use_garch and use_ceemdan) else ("GARCH-LSTM" if use_garch else "LSTM")
     print(f"\n{'=' * 60}")
     print(f"Training {model_type} model for {asset}")
     print(f"Horizons: {num_horizons}, Sequence Length: {seq_length}")
+    print(f"CEEMDAN: {use_ceemdan}, IMFs: {num_imfs if use_ceemdan else 'N/A'}")
     print(f"{'=' * 60}")
 
-    # Compute normalization parameters
-    normalize_mean = float(np.mean(log_returns))
-    normalize_std = float(np.std(log_returns))
+    # Prepare data based on CEEMDAN usage
+    if use_ceemdan and use_garch:
+        # CEEMDAN preprocessing
+        print("  Applying CEEMDAN decomposition...")
+        X, y, normalize_mean, normalize_std, imf_means, imf_stds = create_ceemdan_sequences(
+            log_returns, seq_length, num_horizons, num_imfs
+        )
+        print(f"  IMF stats: means={imf_means.round(6)}, stds={imf_stds.round(4)}")
+        print(f"  Created {len(X)} sequences (seq_len={seq_length}, features={num_imfs})")
+    else:
+        # Legacy mode: just normalized returns
+        normalize_mean = float(np.mean(log_returns))
+        normalize_std = float(np.std(log_returns))
+        if normalize_std < 1e-10:
+            normalize_std = 1e-10
 
-    # Avoid division by zero
-    if normalize_std < 1e-10:
-        normalize_std = 1e-10
+        normalized_returns = (log_returns - normalize_mean) / normalize_std
+        X, y = create_multi_horizon_sequences(normalized_returns, seq_length, num_horizons)
+        imf_means, imf_stds = None, None
+        print(f"  Created {len(X)} sequences (seq_len={seq_length})")
 
     print(f"Log returns stats: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
-
-    # Normalize log returns for training
-    normalized_returns = (log_returns - normalize_mean) / normalize_std
-
-    # Create multi-horizon sequences
-    X, y = create_multi_horizon_sequences(normalized_returns, seq_length, num_horizons)
-    print(f"Created {len(X)} sequences (seq_len={seq_length}, horizons={num_horizons})")
 
     if len(X) < batch_size:
         print(f"⚠ Not enough sequences ({len(X)} < {batch_size}), skipping...")
@@ -256,16 +358,9 @@ def train_lstm_model(
 
     print(f"Train sequences: {len(X_train_seq)}, Validation sequences: {len(X_val_seq)}")
 
-    # Convert to tensors - shape depends on model type
-    if use_garch:
-        # GARCH-LSTM expects (batch, seq_len) - no unsqueeze needed
-        X_train_tensor = torch.FloatTensor(X_train_seq).to(DEVICE)
-        X_val_tensor = torch.FloatTensor(X_val_seq).to(DEVICE)
-    else:
-        # Legacy LSTM expects (batch, seq_len, 1)
-        X_train_tensor = torch.FloatTensor(X_train_seq).unsqueeze(-1).to(DEVICE)
-        X_val_tensor = torch.FloatTensor(X_val_seq).unsqueeze(-1).to(DEVICE)
-
+    # Convert to tensors
+    X_train_tensor = torch.FloatTensor(X_train_seq).to(DEVICE)
+    X_val_tensor = torch.FloatTensor(X_val_seq).to(DEVICE)
     y_train_tensor = torch.FloatTensor(y_train_seq).to(DEVICE)
     y_val_tensor = torch.FloatTensor(y_val_seq).to(DEVICE)
 
@@ -282,8 +377,16 @@ def train_lstm_model(
             hidden_size=hidden_size,
             num_layers=num_layers,
             num_horizons=num_horizons,
+            norm_mean=normalize_mean,
+            norm_std=normalize_std,
+            use_ceemdan=use_ceemdan,
+            num_imfs=num_imfs,
         ).to(DEVICE)
-        print("  Using GARCH-LSTM model with Student-t loss and learnable volatility")
+        if use_ceemdan:
+            print("  Using GARCH-CEEMDAN-LSTM: 6 IMFs + GARCH volatility = 7 features")
+        else:
+            print("  Using GARCH-LSTM: returns + GARCH volatility = 2 features")
+        print("  GARCH operates on RAW returns (denormalized internally)")
     else:
         model = LSTMDistributionModel(
             input_size=1,
@@ -393,8 +496,13 @@ def train_lstm_model(
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
 
-    # Use different filename for GARCH model
-    model_prefix = "garch_lstm" if use_garch else "lstm"
+    # Use different filename based on model type
+    if use_ceemdan and use_garch:
+        model_prefix = "garch_ceemdan_lstm"
+    elif use_garch:
+        model_prefix = "garch_lstm"
+    else:
+        model_prefix = "lstm"
     model_path = save_path / f"{model_prefix}_{asset}.pt"
 
     save_dict = {
@@ -404,11 +512,19 @@ def train_lstm_model(
         "num_layers": num_layers,
         "seq_length": seq_length,
         "num_horizons": num_horizons,
-        "model_type": "garch_lstm" if use_garch else "lstm",
+        "model_type": model_prefix,
         # Normalization parameters for inference
         "normalize_mean": normalize_mean,
         "normalize_std": normalize_std,
+        # CEEMDAN parameters
+        "use_ceemdan": use_ceemdan and use_garch,
+        "num_imfs": num_imfs if (use_ceemdan and use_garch) else 0,
     }
+
+    # Save IMF normalization if CEEMDAN was used
+    if use_ceemdan and use_garch and imf_means is not None and imf_stds is not None:
+        save_dict["imf_means"] = imf_means.tolist()
+        save_dict["imf_stds"] = imf_stds.tolist()
 
     # Save GARCH parameters if applicable
     if use_garch:
@@ -423,6 +539,8 @@ def train_lstm_model(
     print(f"✓ Model saved to {model_path}")
     print(f"  Horizons: {num_horizons}")
     print(f"  Normalization: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
+    if use_ceemdan and use_garch:
+        print(f"  CEEMDAN: {num_imfs} IMFs")
 
     return model
 
@@ -470,7 +588,7 @@ def main():
     parser.add_argument("--no-ceemdan", action="store_true", help="Disable CEEMDAN preprocessing")
     parser.add_argument("--no-garch", action="store_true", help="Train legacy LSTM without GARCH")
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
-    parser.add_argument("--days", type=int, default=180, help="Days of historical data")
+    parser.add_argument("--days", type=int, default=360, help="Days of historical data")
     args = parser.parse_args()
 
     use_garch = not args.no_garch
@@ -482,7 +600,12 @@ def main():
     # Number of days of historical data to fetch for training
     training_days = args.days
 
-    model_type = "GARCH-LSTM" if use_garch else "LSTM"
+    if use_garch and use_ceemdan:
+        model_type = "GARCH-CEEMDAN-LSTM"
+    elif use_garch:
+        model_type = "GARCH-LSTM"
+    else:
+        model_type = "LSTM"
 
     print("=" * 60)
     print(f"CrunchDAO Synth - {model_type} Training")
@@ -523,23 +646,14 @@ def main():
             print(f"⚠ Not enough data for {asset} ({len(log_returns)} < {min_required}), skipping...")
             continue
 
-        # Optional CEEMDAN decomposition
-        if use_ceemdan:
-            print(f"  Applying CEEMDAN decomposition for {asset}...")
-            imfs = get_ceemdan_decomposition(log_returns, n_imfs=6)
-            if imfs is not None:
-                # Save IMFs for later analysis
-                imf_path = Path("resources") / f"imfs_{asset}.npy"
-                np.save(imf_path, imfs)
-                print(f"  ✓ Saved {imfs.shape[0]} IMFs to {imf_path}")
-
-        # Train model with log returns
+        # Train model with log returns (CEEMDAN is done inside train_lstm_model now)
         train_lstm_model(
             log_returns,
             asset,
             num_horizons=DEFAULT_NUM_HORIZONS,
             save_dir="resources",
             use_garch=use_garch,
+            use_ceemdan=use_ceemdan,
             epochs=args.epochs,
         )
 
