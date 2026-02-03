@@ -21,3 +21,5 @@ Directory structure
 ├── README.md          <- Project overview and instructions for developers.
 └── requirements.txt   <- Requirements file for reproducing the environment.
 ```
+
+modeli eğitirken Gaussian Negative Log-Likelihood (NLL) kullanmalısın
