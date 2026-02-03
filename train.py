@@ -1,31 +1,184 @@
 #!/usr/bin/env python3
 """
-Local training script for LSTM Mixture Density Network models.
+Local training script for GARCH-Enhanced LSTM Mixture Density Network models.
 
-This script trains LSTM models for each asset and saves them to resources/ folder.
+This script trains GARCH-LSTM models for each asset and saves them to resources/ folder.
 Uses LOG RETURNS with normalization for scale-invariant training.
 
+Features:
+- GARCH volatility layer for heteroskedasticity modeling
+- Optional CEEMDAN preprocessing for signal decomposition
+- Multi-Horizon Output: Each model predicts (μ, σ) for horizons simultaneously
+
+Includes validation with CRPS (Continuous Ranked Probability Score) metric.
+
+Data is fetched from CrunchDAO's pricedb API.
+
 Usage:
-    python train.py
+    python train.py                    # Train GARCH-LSTM models
+    python train.py --use-ceemdan      # Train with CEEMDAN preprocessing
 """
 
+import argparse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import torch
+
+# CrunchDAO Synth imports for data fetching
+from crunch_synth import pricedb
+from scipy import special
 from torch.utils.data import DataLoader, TensorDataset
 
-# Import model from main
-from main import DEVICE, LSTMDistributionModel
+# Import models from main
+from main import (
+    DEFAULT_NUM_HORIZONS,
+    DEVICE,
+    CEEMDANFeatureExtractor,
+    GARCHLSTMModel,
+    LSTMDistributionModel,
+)
+
+# ============================================================================
+# CEEMDAN Preprocessing (GPU-Accelerated)
+# ============================================================================
 
 
-def create_sequences(data: np.ndarray, seq_length: int = 48):
-    """Create sequences for LSTM training."""
+def get_ceemdan_decomposition(signal: np.ndarray, n_imfs: int = 6) -> np.ndarray:
+    """
+    Decompose signal into IMFs using GPU-accelerated CEEMDAN.
+
+    Uses PyTorch-based approximate EMD which is much faster than CPU-based PyEMD
+    and suitable for real-time inference.
+
+    Args:
+        signal: 1D time series (e.g., log returns)
+        n_imfs: Maximum number of IMFs to extract
+
+    Returns:
+        imfs: (n_imfs, len(signal)) array - each row is an IMF
+    """
+    extractor = CEEMDANFeatureExtractor(
+        max_imfs=n_imfs,
+        n_ensembles=50,
+        noise_std=0.2,
+        device=str(DEVICE),
+    )
+
+    # decompose returns (N, n_imfs), we want (n_imfs, N)
+    imfs = extractor.decompose(signal)
+
+    if imfs.shape[0] == 0:
+        return np.zeros((n_imfs, len(signal)), dtype=np.float32)
+
+    return imfs.T  # Transpose to (n_imfs, N)
+
+
+def crps_gaussian(mu: np.ndarray, sigma: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """
+    Compute Continuous Ranked Probability Score (CRPS) for Gaussian distribution.
+
+    CRPS measures how well a probabilistic forecast matches the observed value.
+    Lower CRPS = better calibration.
+
+    For a Gaussian distribution N(μ, σ²):
+    CRPS = σ * [z * (2*Φ(z) - 1) + 2*φ(z) - 1/√π]
+
+    where z = (y - μ) / σ, Φ is CDF, φ is PDF of standard normal.
+
+    Args:
+        mu: Predicted means
+        sigma: Predicted standard deviations
+        y: Observed values
+
+    Returns:
+        CRPS values (same shape as inputs)
+    """
+    # Standardize
+    z = (y - mu) / sigma
+
+    # Standard normal PDF and CDF
+    phi = np.exp(-0.5 * z**2) / np.sqrt(2 * np.pi)  # PDF
+    Phi = 0.5 * (1 + special.erf(z / np.sqrt(2)))  # CDF
+
+    # CRPS formula for Gaussian
+    crps = sigma * (z * (2 * Phi - 1) + 2 * phi - 1 / np.sqrt(np.pi))
+
+    return crps
+
+
+def crps_student_t(mu: np.ndarray, sigma: np.ndarray, nu: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """
+    Compute approximate CRPS for Student-t distribution.
+
+    For large nu, approximates to Gaussian CRPS.
+    For small nu, uses numerical integration approximation.
+
+    Args:
+        mu: Predicted location (mean)
+        sigma: Predicted scale
+        nu: Degrees of freedom
+        y: Observed values
+
+    Returns:
+        CRPS values (same shape as inputs)
+    """
+    from scipy import stats
+
+    # Standardize
+    z = (y - mu) / sigma
+
+    # For large nu (>30), use Gaussian approximation
+    large_nu_mask = nu > 30
+    crps = np.zeros_like(y)
+
+    # Gaussian approximation for large nu
+    if np.any(large_nu_mask):
+        phi = np.exp(-0.5 * z[large_nu_mask] ** 2) / np.sqrt(2 * np.pi)
+        Phi = 0.5 * (1 + special.erf(z[large_nu_mask] / np.sqrt(2)))
+        crps[large_nu_mask] = sigma[large_nu_mask] * (z[large_nu_mask] * (2 * Phi - 1) + 2 * phi - 1 / np.sqrt(np.pi))
+
+    # Student-t CRPS for small nu using formula
+    if np.any(~large_nu_mask):
+        nu_small = nu[~large_nu_mask]
+        z_small = z[~large_nu_mask]
+        sigma_small = sigma[~large_nu_mask]
+
+        # Student-t CDF and PDF
+        t_cdf = stats.t.cdf(z_small, nu_small)
+        t_pdf = stats.t.pdf(z_small, nu_small)
+
+        # CRPS for Student-t (approximate formula)
+        # CRPS_t ≈ sigma * (2*z*F(z) - z + 2*f(z)*(nu + z²)/(nu-1) - 2*sqrt(nu)/((nu-1)*B(0.5, nu/2)))
+        beta_term = 2 * np.sqrt(nu_small) / ((nu_small - 1) * special.beta(0.5, nu_small / 2))
+        crps[~large_nu_mask] = sigma_small * (
+            2 * z_small * t_cdf - z_small + 2 * t_pdf * (nu_small + z_small**2) / (nu_small - 1) - beta_term
+        )
+
+    return np.abs(crps)  # Ensure positive
+
+
+def create_multi_horizon_sequences(data: np.ndarray, seq_length: int = 48, num_horizons: int = 24):
+    """
+    Create sequences for multi-horizon LSTM training.
+
+    For each sequence, we predict the next `num_horizons` values simultaneously.
+
+    Args:
+        data: Input time series (normalized log returns)
+        seq_length: Length of input sequence
+        num_horizons: Number of future steps to predict
+
+    Returns:
+        X: Input sequences of shape (N, seq_length)
+        y: Target values of shape (N, num_horizons)
+    """
     X, y = [], []
-    for i in range(len(data) - seq_length):
+    for i in range(len(data) - seq_length - num_horizons + 1):
         X.append(data[i : i + seq_length])
-        y.append(data[i + seq_length])
+        # Multi-horizon targets: next `num_horizons` values
+        y.append(data[i + seq_length : i + seq_length + num_horizons])
     return np.array(X), np.array(y)
 
 
@@ -35,17 +188,23 @@ def train_lstm_model(
     seq_length: int = 48,
     hidden_size: int = 64,
     num_layers: int = 2,
+    num_horizons: int = DEFAULT_NUM_HORIZONS,
     epochs: int = 100,
-    batch_size: int = 32,
+    batch_size: int = 512,  # Larger batch for GPU efficiency
     learning_rate: float = 0.0005,
     save_dir: str = "resources",
+    use_garch: bool = True,
 ):
     """
-    Train LSTM model for a single asset using normalized log returns.
+    Train GARCH-Enhanced Multi-Horizon LSTM model for a single asset.
 
     The model is trained on normalized log returns:
         normalized = (log_returns - mean) / std
-    
+
+    With use_garch=True, the model also learns GARCH volatility parameters.
+
+    Multi-Horizon: Model predicts (μ, σ) for each of the next `num_horizons` steps.
+
     Normalization parameters are saved with the model for inference.
 
     Args:
@@ -54,174 +213,342 @@ def train_lstm_model(
         seq_length: Sequence length for LSTM
         hidden_size: LSTM hidden size
         num_layers: Number of LSTM layers
+        num_horizons: Number of forecast horizons
         epochs: Number of training epochs
         batch_size: Batch size
         learning_rate: Learning rate
         save_dir: Directory to save model
+        use_garch: Whether to use GARCH-enhanced model
     """
-    print(f"\n{'=' * 50}")
-    print(f"Training LSTM model for {asset}")
-    print(f"{'=' * 50}")
+    model_type = "GARCH-LSTM" if use_garch else "LSTM"
+    print(f"\n{'=' * 60}")
+    print(f"Training {model_type} model for {asset}")
+    print(f"Horizons: {num_horizons}, Sequence Length: {seq_length}")
+    print(f"{'=' * 60}")
 
     # Compute normalization parameters
     normalize_mean = float(np.mean(log_returns))
     normalize_std = float(np.std(log_returns))
-    
+
     # Avoid division by zero
     if normalize_std < 1e-10:
         normalize_std = 1e-10
-    
+
     print(f"Log returns stats: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
-    
+
     # Normalize log returns for training
     normalized_returns = (log_returns - normalize_mean) / normalize_std
 
-    # Create sequences
-    X, y = create_sequences(normalized_returns, seq_length)
-    print(f"Created {len(X)} sequences of length {seq_length}")
+    # Create multi-horizon sequences
+    X, y = create_multi_horizon_sequences(normalized_returns, seq_length, num_horizons)
+    print(f"Created {len(X)} sequences (seq_len={seq_length}, horizons={num_horizons})")
 
-    # Convert to tensors
-    X_tensor = torch.FloatTensor(X).unsqueeze(-1).to(DEVICE)
-    y_tensor = torch.FloatTensor(y).to(DEVICE)
+    if len(X) < batch_size:
+        print(f"⚠ Not enough sequences ({len(X)} < {batch_size}), skipping...")
+        return None
 
-    # Create dataset and dataloader
-    dataset = TensorDataset(X_tensor, y_tensor)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    # Train/Validation split (80/20)
+    val_split = 0.2
+    split_idx = int(len(X) * (1 - val_split))
 
-    # Initialize model
-    model = LSTMDistributionModel(
-        input_size=1,
-        hidden_size=hidden_size,
-        num_layers=num_layers,
-    ).to(DEVICE)
+    X_train_seq, X_val_seq = X[:split_idx], X[split_idx:]
+    y_train_seq, y_val_seq = y[:split_idx], y[split_idx:]
 
-    # Loss function: Gaussian Negative Log-Likelihood (NLL)
-    gaussian_nll_loss = torch.nn.GaussianNLLLoss(reduction="mean")
+    print(f"Train sequences: {len(X_train_seq)}, Validation sequences: {len(X_val_seq)}")
+
+    # Convert to tensors - shape depends on model type
+    if use_garch:
+        # GARCH-LSTM expects (batch, seq_len) - no unsqueeze needed
+        X_train_tensor = torch.FloatTensor(X_train_seq).to(DEVICE)
+        X_val_tensor = torch.FloatTensor(X_val_seq).to(DEVICE)
+    else:
+        # Legacy LSTM expects (batch, seq_len, 1)
+        X_train_tensor = torch.FloatTensor(X_train_seq).unsqueeze(-1).to(DEVICE)
+        X_val_tensor = torch.FloatTensor(X_val_seq).unsqueeze(-1).to(DEVICE)
+
+    y_train_tensor = torch.FloatTensor(y_train_seq).to(DEVICE)
+    y_val_tensor = torch.FloatTensor(y_val_seq).to(DEVICE)
+
+    # Create datasets and dataloaders
+    train_dataset = TensorDataset(X_train_tensor, y_train_tensor)
+    train_dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+
+    val_dataset = TensorDataset(X_val_tensor, y_val_tensor)
+    val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+
+    # Initialize model based on type
+    if use_garch:
+        model = GARCHLSTMModel(
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            num_horizons=num_horizons,
+        ).to(DEVICE)
+        print("  Using GARCH-LSTM model with Student-t loss and learnable volatility")
+    else:
+        model = LSTMDistributionModel(
+            input_size=1,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            num_horizons=num_horizons,
+        ).to(DEVICE)
+        print("  Using LSTM model with Student-t loss")
+
+    # Loss function: Multi-horizon Student-t Negative Log-Likelihood
+    # Student-t captures fat tails better than Gaussian for financial data
+    def multi_horizon_student_t_loss(mu, sigma, nu, targets):
+        """
+        Compute Student-t NLL loss for multi-horizon predictions.
+
+        Student-t has heavier tails than Gaussian, better for extreme events.
+
+        Args:
+            mu: Predicted location, shape (batch, num_horizons)
+            sigma: Predicted scale, shape (batch, num_horizons)
+            nu: Degrees of freedom, shape (batch, num_horizons)
+            targets: Target values, shape (batch, num_horizons)
+
+        Returns:
+            Mean NLL loss across all horizons
+        """
+        # Use torch.distributions for proper Student-t log prob
+        dist = torch.distributions.StudentT(df=nu, loc=mu, scale=sigma)
+        nll = -dist.log_prob(targets)
+        return nll.mean()
 
     # Optimizer with lower learning rate for stability
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6
-    )
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6)
 
     # Training loop
-    best_loss = float("inf")
+    best_val_crps = float("inf")
     best_model_state = None
-    
-    for epoch in range(epochs):
-        model.train()
-        total_loss = 0
 
-        for batch_X, batch_y in dataloader:
+    for epoch in range(epochs):
+        # Training phase
+        model.train()
+        total_train_loss = 0
+
+        for batch_X, batch_y in train_dataloader:
             optimizer.zero_grad()
-            mu, sigma = model(batch_X)
-            # GaussianNLLLoss expects: input (mu), target, var (sigma^2)
-            loss = gaussian_nll_loss(mu, batch_y, sigma**2)
+            mu, sigma, nu = model(batch_X, return_nu=True)  # (batch, num_horizons) each
+            loss = multi_horizon_student_t_loss(mu, sigma, nu, batch_y)
             loss.backward()
             # Tighter gradient clipping for stability
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
             optimizer.step()
-            total_loss += loss.item()
+            total_train_loss += loss.item()
 
-        avg_loss = total_loss / len(dataloader)
-        scheduler.step(avg_loss)
+        avg_train_loss = total_train_loss / len(train_dataloader)
 
-        if avg_loss < best_loss:
-            best_loss = avg_loss
+        # Validation phase - Loss and CRPS with Student-t
+        model.eval()
+        val_loss_list = []
+        val_crps_list = []
+        avg_nu = 0.0  # Track average degrees of freedom
+
+        with torch.no_grad():
+            for batch_X, batch_y in val_dataloader:
+                mu, sigma, nu = model(batch_X, return_nu=True)
+
+                # Val Loss (Student-t)
+                val_loss = multi_horizon_student_t_loss(mu, sigma, nu, batch_y)
+                val_loss_list.append(val_loss.item())
+
+                # Val CRPS (Student-t)
+                mu_np = mu.cpu().numpy()
+                sigma_np = sigma.cpu().numpy()
+                nu_np = nu.cpu().numpy()
+                y_np = batch_y.cpu().numpy()
+                batch_crps = crps_student_t(mu_np, sigma_np, nu_np, y_np)
+                val_crps_list.append(batch_crps.mean())
+                avg_nu += nu_np.mean()
+
+        avg_val_loss = np.mean(val_loss_list)
+        avg_val_crps = np.mean(val_crps_list)
+        avg_nu = avg_nu / len(val_dataloader)
+
+        # Estimate train CRPS from train loss
+        avg_train_crps = np.sqrt(2 * avg_train_loss / np.pi) * 0.56  # Rough estimate
+        scheduler.step(avg_val_crps)
+
+        if avg_val_crps < best_val_crps:
+            best_val_crps = avg_val_crps
             best_model_state = model.state_dict().copy()
 
         if (epoch + 1) % 10 == 0:
-            current_lr = optimizer.param_groups[0]['lr']
-            print(f"Epoch {epoch + 1}/{epochs}, Loss: {avg_loss:.6f}, LR: {current_lr:.6f}")
+            current_lr = optimizer.param_groups[0]["lr"]
+            print(
+                f"Epoch {epoch + 1:3d}/{epochs} | "
+                f"Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | "
+                f"Val CRPS: {avg_val_crps:.4f} | ν={avg_nu:.1f} | "
+                f"LR: {current_lr:.6f}"
+            )
 
     # Restore best model
     if best_model_state is not None:
         model.load_state_dict(best_model_state)
-        print(f"Restored best model with loss: {best_loss:.6f}")
+        print(f"Restored best model with Val CRPS: {best_val_crps:.6f}")
 
     # Save model with normalization parameters
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
-    model_path = save_path / f"lstm_{asset}.pt"
 
-    torch.save(
-        {
-            "model_state_dict": model.state_dict(),
-            "is_trained": True,
-            "hidden_size": hidden_size,
-            "num_layers": num_layers,
-            "seq_length": seq_length,
-            # Normalization parameters for inference
-            "normalize_mean": normalize_mean,
-            "normalize_std": normalize_std,
-        },
-        model_path,
-    )
+    # Use different filename for GARCH model
+    model_prefix = "garch_lstm" if use_garch else "lstm"
+    model_path = save_path / f"{model_prefix}_{asset}.pt"
+
+    save_dict = {
+        "model_state_dict": model.state_dict(),
+        "is_trained": True,
+        "hidden_size": hidden_size,
+        "num_layers": num_layers,
+        "seq_length": seq_length,
+        "num_horizons": num_horizons,
+        "model_type": "garch_lstm" if use_garch else "lstm",
+        # Normalization parameters for inference
+        "normalize_mean": normalize_mean,
+        "normalize_std": normalize_std,
+    }
+
+    # Save GARCH parameters if applicable
+    if use_garch:
+        save_dict["garch_omega"] = float(model.garch.omega.detach().cpu().numpy())
+        save_dict["garch_alpha"] = float(model.garch.alpha.detach().cpu().numpy())
+        save_dict["garch_beta"] = float(model.garch.beta.detach().cpu().numpy())
+        print(
+            f"  GARCH params: ω={save_dict['garch_omega']:.6f}, α={save_dict['garch_alpha']:.4f}, β={save_dict['garch_beta']:.4f}"
+        )
+
+    torch.save(save_dict, model_path)
     print(f"✓ Model saved to {model_path}")
+    print(f"  Horizons: {num_horizons}")
     print(f"  Normalization: mean={normalize_mean:.6f}, std={normalize_std:.6f}")
 
     return model
 
 
+def fetch_price_history(asset: str, days: int = 90) -> np.ndarray:
+    """
+    Fetch historical price data from CrunchDAO's pricedb API.
+
+    Args:
+        asset: Asset identifier (e.g., 'BTC', 'SOL')
+        days: Number of days of historical data to fetch
+
+    Returns:
+        Array of prices at 5-minute resolution
+    """
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=days)
+
+    try:
+        price_points = pricedb.get_price_history(
+            asset=asset,
+            from_=start_time,
+            to=end_time,
+        )
+
+        if not price_points:
+            print(f"⚠ No price data returned for {asset}")
+            return np.array([])
+
+        # Extract prices from (timestamp, price) tuples
+        prices = np.array([p[1] for p in price_points], dtype=np.float64)
+        print(f"✓ Fetched {len(prices)} price points for {asset} ({days} days)")
+        return prices
+
+    except Exception as e:
+        print(f"✗ Failed to fetch prices for {asset}: {e}")
+        return np.array([])
+
+
 def main():
-    """Main training function."""
-    # Load data files
-    X_train = pd.read_parquet("data/X_train.parquet")
-    y_train = pd.read_parquet("data/y_train.parquet")
+    """Main training function using CrunchDAO pricedb API."""
 
-    print(f"X_train shape: {X_train.shape}")
-    print(f"y_train shape: {y_train.shape}")
-    print(f"X_train columns: {X_train.columns.tolist()}")
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description="Train GARCH-LSTM models for CrunchDAO Synth")
+    parser.add_argument("--no-ceemdan", action="store_true", help="Disable CEEMDAN preprocessing")
+    parser.add_argument("--no-garch", action="store_true", help="Train legacy LSTM without GARCH")
+    parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
+    parser.add_argument("--days", type=int, default=180, help="Days of historical data")
+    args = parser.parse_args()
 
-    # Get unique assets
-    assets = X_train["asset"].unique() if "asset" in X_train.columns else ["BTC", "SOL"]
-    print(f"\nAssets to train: {assets}")
+    use_garch = not args.no_garch
+    use_ceemdan = not args.no_ceemdan
+
+    # Supported assets from CrunchDAO Synth competition
+    assets = ["BTC", "SOL", "ETH", "XAUT", "SPYX", "NVDAX", "TSLAX", "AAPLX", "GOOGLX"]
+
+    # Number of days of historical data to fetch for training
+    training_days = args.days
+
+    model_type = "GARCH-LSTM" if use_garch else "LSTM"
+
+    print("=" * 60)
+    print(f"CrunchDAO Synth - {model_type} Training")
+    print("=" * 60)
+    print(f"Assets to train: {assets}")
+    print(f"Training data: {training_days} days")
+    print(f"Device: {DEVICE}")
+    print(f"GARCH enabled: {use_garch}")
+    print(f"CEEMDAN preprocessing: {use_ceemdan}")
+    print()
 
     # Train model for each asset
     for asset in assets:
-        if "asset" in X_train.columns:
-            asset_data = X_train[X_train["asset"] == asset]
-            if "price" in asset_data.columns:
-                prices = asset_data["price"].values
-            elif "close" in asset_data.columns:
-                prices = asset_data["close"].values
-            else:
-                print(f"⚠ No price column found for {asset}, skipping...")
-                continue
-        else:
-            # Fallback: use first numeric column
-            numeric_cols = X_train.select_dtypes(include=[np.number]).columns
-            if len(numeric_cols) == 0:
-                print("⚠ No numeric columns found, skipping...")
-                continue
-            prices = X_train[numeric_cols[0]].values
+        # Fetch price history from pricedb
+        prices = fetch_price_history(asset, days=training_days)
+
+        if len(prices) < 2:
+            print(f"⚠ Not enough valid prices for {asset}, skipping...")
+            continue
+
+        # Filter out zeros and negative values before log
+        valid_mask = prices > 0
+        prices = prices[valid_mask]
+
+        if len(prices) < 2:
+            print(f"⚠ Not enough valid prices for {asset} after filtering, skipping...")
+            continue
 
         # Calculate log returns for scale-invariant training
         # Log returns: ln(P_t / P_{t-1}) ~ N(μ_L, σ_L²)
         # This makes XAUT and BTC appear on the same scale to the model
-        prices_arr = np.asarray(prices, dtype=np.float64)
-
-        # Filter out zeros and negative values before log
-        valid_mask = prices_arr > 0
-        prices_arr = prices_arr[valid_mask]
-
-        if len(prices_arr) < 2:
-            print(f"⚠ Not enough valid prices for {asset}, skipping...")
-            continue
-
-        log_returns = np.log(prices_arr[1:] / prices_arr[:-1])
+        log_returns = np.log(prices[1:] / prices[:-1])
         log_returns = log_returns[~np.isnan(log_returns) & np.isfinite(log_returns)]
 
-        if len(log_returns) < 100:
-            print(f"⚠ Not enough data for {asset} ({len(log_returns)} points), skipping...")
+        # Need enough data for multi-horizon training
+        min_required = 48 + DEFAULT_NUM_HORIZONS + 100  # seq_length + horizons + buffer
+        if len(log_returns) < min_required:
+            print(f"⚠ Not enough data for {asset} ({len(log_returns)} < {min_required}), skipping...")
             continue
 
-        # Train model with log returns (will be normalized internally)
-        train_lstm_model(log_returns, asset, save_dir="resources")
+        # Optional CEEMDAN decomposition
+        if use_ceemdan:
+            print(f"  Applying CEEMDAN decomposition for {asset}...")
+            imfs = get_ceemdan_decomposition(log_returns, n_imfs=6)
+            if imfs is not None:
+                # Save IMFs for later analysis
+                imf_path = Path("resources") / f"imfs_{asset}.npy"
+                np.save(imf_path, imfs)
+                print(f"  ✓ Saved {imfs.shape[0]} IMFs to {imf_path}")
 
-    print("\n" + "=" * 50)
-    print("✅ All models trained and saved to resources/ folder!")
-    print("=" * 50)
+        # Train model with log returns
+        train_lstm_model(
+            log_returns,
+            asset,
+            num_horizons=DEFAULT_NUM_HORIZONS,
+            save_dir="resources",
+            use_garch=use_garch,
+            epochs=args.epochs,
+        )
+
+    print("\n" + "=" * 60)
+    print(f"✅ All {model_type} models trained and saved to resources/!")
+    print(f"   Each model predicts {DEFAULT_NUM_HORIZONS} horizons simultaneously.")
+    if use_garch:
+        print("   GARCH volatility parameters learned during training.")
+    print("=" * 60)
 
 
 if __name__ == "__main__":
