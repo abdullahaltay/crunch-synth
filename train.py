@@ -275,7 +275,7 @@ def train_lstm_model(
     log_returns: np.ndarray,
     asset: str,
     seq_length: int = 48,
-    hidden_size: int = 128,
+    hidden_size: int = 64,
     num_layers: int = 2,
     num_horizons: int = DEFAULT_NUM_HORIZONS,
     epochs: int = 100,
@@ -418,8 +418,8 @@ def train_lstm_model(
         nll = -dist.log_prob(targets)
         return nll.mean()
 
-    # Optimizer with lower learning rate for stability
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    # Optimizer with weight decay (L2 regularization) for better generalization
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6)
 
     # Training loop
@@ -588,7 +588,7 @@ def main():
     parser.add_argument("--no-ceemdan", action="store_true", help="Disable CEEMDAN preprocessing")
     parser.add_argument("--no-garch", action="store_true", help="Train legacy LSTM without GARCH")
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
-    parser.add_argument("--days", type=int, default=360, help="Days of historical data")
+    parser.add_argument("--days", type=int, default=180, help="Days of historical data")
     args = parser.parse_args()
 
     use_garch = not args.no_garch

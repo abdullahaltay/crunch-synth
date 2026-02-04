@@ -1,20 +1,19 @@
-Raw Log Returns
-    │
-    ├─────────────────────────────────┐
-    │                                 │
-    ▼                                 ▼
-CEEMDAN Decomposition            GARCH Layer
-(Causal, no look-ahead)         (Raw returns)
-    │                                 │
-    ▼                                 ▼
-6 IMFs (normalized)              Volatility (log-normalized)
-    │                                 │
-    └────────────┬────────────────────┘
+IMFs (6) + Volatility (1)
+         │
+         ▼
+    LSTM (all outputs)
+         │
+         ▼
+ Temporal Self-Attention ◄─── "hangi timestep önemli?"
+         │
+         ├─────────────────────┐
+         ▼                     ▼
+    Mean Pooling          Residual Proj
+         │                     │
+         └─────── + ───────────┘
                  │
                  ▼
-    LSTM Input: [imf1, ..., imf6, volatility]
-                    (7 features)
+            LayerNorm
                  │
                  ▼
-        Multi-Horizon Output
-        (μ, σ, ν) × 24 horizons
+         Output Heads (μ, σ, ν)

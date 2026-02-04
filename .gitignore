@@ -211,5 +211,5 @@ __marimo__/
 *.parquet
 *.json
 *.ipynb
-*.pt
+# *.pt
 *.npy

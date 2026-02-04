@@ -529,6 +529,7 @@ class GARCHLSTMModel(nn.Module):
         # With CEEMDAN: 6 IMFs + 1 volatility = 7
         # Without CEEMDAN: 1 return + 1 volatility = 2
         input_size = num_imfs + 1 if use_ceemdan else 2
+        self.input_size = input_size
 
         # LSTM with variable input size
         self.lstm = nn.LSTM(
@@ -538,6 +539,22 @@ class GARCHLSTMModel(nn.Module):
             batch_first=True,
             dropout=dropout if num_layers > 1 else 0,
         )
+
+        # === NEW: Temporal Attention over LSTM outputs ===
+        # Instead of using only last hidden state, attend over all timesteps
+        self.temporal_attention = nn.MultiheadAttention(
+            embed_dim=hidden_size,
+            num_heads=4,
+            dropout=dropout,
+            batch_first=True,
+        )
+
+        # === NEW: Layer Normalization for training stability ===
+        self.layer_norm = nn.LayerNorm(hidden_size)
+
+        # === NEW: Residual connection from input to output ===
+        # Projects input features to hidden size for skip connection
+        self.residual_proj = nn.Linear(input_size, hidden_size)
 
         # Optional Cross-Asset Attention
         if use_cross_attention:
@@ -629,8 +646,25 @@ class GARCHLSTMModel(nn.Module):
             features = torch.stack([returns, normalized_volatility], dim=-1)  # (batch, seq_len, 2)
 
         # LSTM forward pass
-        lstm_out, (h_n, c_n) = self.lstm(features)
-        last_hidden = lstm_out[:, -1, :]
+        lstm_out, (h_n, c_n) = self.lstm(features)  # lstm_out: (batch, seq_len, hidden)
+
+        # === NEW: Temporal Attention over all LSTM outputs ===
+        # Self-attention to learn which timesteps are most important
+        attn_out, _ = self.temporal_attention(lstm_out, lstm_out, lstm_out)
+
+        # Aggregate: mean over time (could also use last or weighted sum)
+        temporal_repr = attn_out.mean(dim=1)  # (batch, hidden)
+
+        # === NEW: Residual connection from input ===
+        # Provides direct gradient path and preserves input signal
+        input_summary = features.mean(dim=1)  # (batch, input_size)
+        residual = self.residual_proj(input_summary)  # (batch, hidden)
+
+        # Combine: LSTM temporal repr + residual skip connection
+        combined = temporal_repr + residual
+
+        # === NEW: Layer Normalization for stability ===
+        last_hidden = self.layer_norm(combined)
 
         # Optional Cross-Asset Attention (applied during inference if enabled)
         if self.cross_attention is not None and hasattr(self, "_current_asset"):
