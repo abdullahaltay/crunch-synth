@@ -193,7 +193,7 @@ def create_multi_horizon_sequences(data: np.ndarray, seq_length: int = 48, num_h
 
 
 def create_ceemdan_sequences(
-    log_returns: np.ndarray, seq_length: int = 48, num_horizons: int = 24, num_imfs: int = 6
+    log_returns: np.ndarray, seq_length: int = 48, num_horizons: int = 24, num_imfs: int = 6, train_ratio: float = 0.8
 ) -> tuple:
     """
     Create sequences from CEEMDAN-decomposed log returns.
@@ -202,6 +202,9 @@ def create_ceemdan_sequences(
     1. Decomposes log returns into IMFs using causal CEEMDAN
     2. Normalizes IMFs using GLOBAL std (preserves relative importance)
     3. Creates sequences for training
+
+    CRITICAL: Normalization stats computed ONLY from training portion (first train_ratio)
+    to prevent data leakage from validation/test sets.
 
     Why global normalization?
     - IMF1 (high-freq) typically has std ~0.01
@@ -214,18 +217,24 @@ def create_ceemdan_sequences(
         seq_length: LSTM sequence length
         num_horizons: Number of forecast horizons
         num_imfs: Number of IMFs to extract
+        train_ratio: Fraction of data used for training (normalization stats computed only from this)
 
     Returns:
         X: IMF sequences (N, seq_length, num_imfs)
         y: Target returns (N, num_horizons) - normalized
-        normalize_mean: Mean of original log returns
-        normalize_std: Std of original log returns (used for all IMFs)
-        imf_means: Mean of each IMF (num_imfs,) - for centering only
+        normalize_mean: Mean of original log returns (from train split only)
+        normalize_std: Std of original log returns (from train split only)
+        imf_means: Mean of each IMF (num_imfs,) - for centering only (train split)
         imf_stds: Original std of each IMF (num_imfs,) - for reference/logging
     """
-    # Compute global normalization parameters (for targets and all IMFs)
-    normalize_mean = float(np.mean(log_returns))
-    normalize_std = float(np.std(log_returns))
+    # === CRITICAL FIX: Compute normalization from TRAIN SPLIT ONLY ===
+    # This prevents data leakage where validation statistics affect training
+    train_end_idx = int(len(log_returns) * train_ratio)
+    train_returns = log_returns[:train_end_idx]
+
+    # Compute global normalization parameters from TRAINING DATA ONLY
+    normalize_mean = float(np.mean(train_returns))
+    normalize_std = float(np.std(train_returns))
     if normalize_std < 1e-10:
         normalize_std = 1e-10
 
@@ -245,12 +254,15 @@ def create_ceemdan_sequences(
         imfs = np.zeros((len(log_returns), num_imfs), dtype=np.float32)
         imfs[:, 0] = log_returns  # Put all signal in first IMF
 
-    # Compute per-IMF means for centering (but NOT per-IMF stds for scaling)
-    imf_means = np.mean(imfs, axis=0)  # (num_imfs,)
-    imf_stds = np.std(imfs, axis=0)  # (num_imfs,) - for logging only
+    # === CRITICAL FIX: Compute IMF stats from TRAINING PORTION ONLY ===
+    # This prevents data leakage where future IMF statistics affect past predictions
+    train_imfs = imfs[:train_end_idx]
+    imf_means = np.mean(train_imfs, axis=0)  # (num_imfs,) - TRAIN ONLY
+    imf_stds = np.std(train_imfs, axis=0)  # (num_imfs,) - for logging only
 
     # GLOBAL normalization: center each IMF, but scale ALL by global_std
     # This preserves relative importance: high-amplitude IMFs remain larger
+    # NOTE: Stats from train split applied to ALL data (train + val)
     normalized_imfs = (imfs - imf_means) / normalize_std  # (N, num_imfs)
 
     # Create sequences
@@ -279,7 +291,7 @@ def train_lstm_model(
     num_layers: int = 2,
     num_horizons: int = DEFAULT_NUM_HORIZONS,
     epochs: int = 100,
-    batch_size: int = 512,  # Larger batch for GPU efficiency
+    batch_size: int = 1024,  # Larger batch for better GPU utilization
     learning_rate: float = 0.0005,
     save_dir: str = "resources",
     use_garch: bool = True,
@@ -371,22 +383,48 @@ def train_lstm_model(
     val_dataset = TensorDataset(X_val_tensor, y_val_tensor)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
+    # === IMPROVED: Asset-specific dropout for overfitting control ===
+    # High-noise assets (SPYX, XAUT, NVDAX) need stronger regularization
+    # to prevent memorizing noise patterns in the IMF decomposition
+    high_noise_assets = {"SPYX", "XAUT", "NVDAX", "TSLAX"}
+    if asset in high_noise_assets:
+        dropout = 0.35  # Aggressive dropout for noisy assets
+        print(f"  ⚠ High-noise asset detected: using dropout={dropout}")
+    else:
+        dropout = 0.2  # Standard dropout for crypto/stable assets
+
+    # === NEW: Asset-specific derivative_weight for macro-sensitive assets ===
+    # SPYX (S&P 500) has volatility targeting mechanisms that respond to macro shocks.
+    # Higher derivative_weight makes the model more responsive to rate-of-change signals.
+    index_assets = {"SPYX"}
+    if asset in index_assets:
+        derivative_weight = 1.5  # 50% more emphasis on velocity/acceleration
+        print(f"  📈 Index asset detected: derivative_weight={derivative_weight}")
+    else:
+        derivative_weight = 1.0
+
     # Initialize model based on type
     if use_garch:
         model = GARCHLSTMModel(
             hidden_size=hidden_size,
             num_layers=num_layers,
+            dropout=dropout,
             num_horizons=num_horizons,
             norm_mean=normalize_mean,
             norm_std=normalize_std,
             use_ceemdan=use_ceemdan,
             num_imfs=num_imfs,
+            derivative_weight=derivative_weight,  # NEW: asset-specific
         ).to(DEVICE)
         if use_ceemdan:
-            print("  Using GARCH-CEEMDAN-LSTM: 6 IMFs + GARCH volatility = 7 features")
+            print("  Using GARCH-CEEMDAN-LSTM: 6 IMFs + vol + 4 Kalman deriv + 2 raw vel = 13 features")
         else:
             print("  Using GARCH-LSTM: returns + GARCH volatility = 2 features")
-        print("  GARCH operates on RAW returns (denormalized internally)")
+        print(f"  Dropout: {dropout}, derivative_weight: {derivative_weight}")
+
+        # === OPTIMIZATION: TensorFloat32 for faster matmul on Ampere+ GPUs ===
+        # torch.compile disabled - sequential loops (GARCH/Kalman) don't benefit
+        torch.set_float32_matmul_precision("high")
     else:
         model = LSTMDistributionModel(
             input_size=1,
@@ -419,8 +457,16 @@ def train_lstm_model(
         return nll.mean()
 
     # Optimizer with weight decay (L2 regularization) for better generalization
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    # Increased weight_decay from 1e-4 to 1e-3 for stronger regularization
+    # This prevents overfitting especially with complex architecture (128 hidden)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6)
+
+    # === NEW: Early Stopping Configuration ===
+    # Stops training if Val CRPS doesn't improve for `patience` epochs
+    # This prevents overfitting observed after ~20 epochs in logs
+    early_stopping_patience = 15
+    epochs_without_improvement = 0
 
     # Training loop
     best_val_crps = float("inf")
@@ -470,21 +516,30 @@ def train_lstm_model(
         avg_val_crps = np.mean(val_crps_list)
         avg_nu = avg_nu / len(val_dataloader)
 
-        # Estimate train CRPS from train loss
-        avg_train_crps = np.sqrt(2 * avg_train_loss / np.pi) * 0.56  # Rough estimate
         scheduler.step(avg_val_crps)
 
         if avg_val_crps < best_val_crps:
             best_val_crps = avg_val_crps
             best_model_state = model.state_dict().copy()
+            epochs_without_improvement = 0  # Reset counter on improvement
+        else:
+            epochs_without_improvement += 1
+
+        # === NEW: Early Stopping Check ===
+        if epochs_without_improvement >= early_stopping_patience:
+            print(f"\n⚠ Early stopping triggered at epoch {epoch + 1}!")
+            print(f"  No improvement in Val CRPS for {early_stopping_patience} epochs.")
+            print(f"  Best Val CRPS: {best_val_crps:.6f}")
+            break
 
         if (epoch + 1) % 10 == 0:
             current_lr = optimizer.param_groups[0]["lr"]
+            best_marker = "*" if epochs_without_improvement == 0 else ""
             print(
                 f"Epoch {epoch + 1:3d}/{epochs} | "
                 f"Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | "
-                f"Val CRPS: {avg_val_crps:.4f} | ν={avg_nu:.1f} | "
-                f"LR: {current_lr:.6f}"
+                f"Val CRPS: {avg_val_crps:.4f}{best_marker} | ν={avg_nu:.1f} | "
+                f"LR: {current_lr:.6f} | ES: {epochs_without_improvement}/{early_stopping_patience}"
             )
 
     # Restore best model
@@ -528,9 +583,9 @@ def train_lstm_model(
 
     # Save GARCH parameters if applicable
     if use_garch:
-        save_dict["garch_omega"] = float(model.garch.omega.detach().cpu().numpy())
-        save_dict["garch_alpha"] = float(model.garch.alpha.detach().cpu().numpy())
-        save_dict["garch_beta"] = float(model.garch.beta.detach().cpu().numpy())
+        save_dict["garch_omega"] = model.garch.omega.detach().cpu().item()
+        save_dict["garch_alpha"] = model.garch.alpha.detach().cpu().item()
+        save_dict["garch_beta"] = model.garch.beta.detach().cpu().item()
         print(
             f"  GARCH params: ω={save_dict['garch_omega']:.6f}, α={save_dict['garch_alpha']:.4f}, β={save_dict['garch_beta']:.4f}"
         )
