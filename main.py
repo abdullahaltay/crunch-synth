@@ -28,8 +28,12 @@ from crunch_synth import TrackerBase
 # Device configuration
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Default model directory
-DEFAULT_MODEL_DIR = Path(__file__).parent / "resources"
+# Default model directory - Docker container compatible
+# In Docker: /workspace/submission/code/resources
+# Locally: relative to this file
+_DOCKER_MODEL_PATH = Path("/workspace/submission/code/resources")
+_LOCAL_MODEL_PATH = Path(__file__).parent / "resources"
+DEFAULT_MODEL_DIR = _DOCKER_MODEL_PATH if _DOCKER_MODEL_PATH.exists() else _LOCAL_MODEL_PATH
 
 # Standard horizons for multi-horizon forecasting
 # Model outputs at 5-minute resolution, covering 4 hours (48 × 5min = 240min)
@@ -1969,7 +1973,7 @@ class LSTMStepTracker(TrackerBase):
         # === MODE SELECTION ASSETS ===
         # Assets that benefit from mode selection (highest-weight component)
         # instead of mixture averaging. Useful for assets with distinct regimes.
-        self.mode_selection_assets = {"XAUT"}  # Gold has distinct safe-haven regimes
+        self.mode_selection_assets = {"XAUT", "AAPLX"}  # Gold and stable stocks have distinct regimes
 
         # === CALM ASSETS: No asymmetric crash component ===
         # These assets don't need the crash skew component (double-counting risk)
@@ -1981,6 +1985,7 @@ class LSTMStepTracker(TrackerBase):
         self.minimum_nu_assets = {
             "XAUT": 10.0,  # Gold: stable, no extreme tails needed
             "SPYX": 10.0,  # S&P 500 index: volatility-targeted
+            "AAPLX": 10.0,  # Apple: stable blue-chip stock
         }
 
         # === CRYPTO ASSETS: Full asymmetric crash component allowed ===
@@ -1996,8 +2001,10 @@ class LSTMStepTracker(TrackerBase):
         self._last_round_key: Optional[Tuple[str, int]] = None  # (asset, horizon) for round tracking
 
         # Load models at initialization (critical for 40s limit)
-        print(f"Using device: {DEVICE}")
+        print(f"[LSTMStepTracker] Using device: {DEVICE}")
+        print(f"[LSTMStepTracker] Model directory: {self.model_dir}")
         self._load_models()
+        print(f"[LSTMStepTracker] Successfully loaded {sum(self.is_trained.values())}/{len(self.supported_assets)} models")
 
     def _load_models(self) -> None:
         """
@@ -2224,8 +2231,8 @@ class LSTMStepTracker(TrackerBase):
             return self._predict_full(asset, horizon, step, _predict_start)
         except Exception as e:
             # On any error, fall back to simple Gaussian
-            print(f"⚠ Prediction error for {asset}: {e}")
-            print("   Using Gaussian fallback")
+            print(f"!!! FALLBACK {asset} !!!")
+            print(f"    Error: {e}")
             return self._fast_gaussian_fallback(asset, horizon, step)
         finally:
             # Update cumulative time
@@ -2777,13 +2784,17 @@ class LSTMStepTracker(TrackerBase):
 
 
 # ============================================================================
-# Fallback Gaussian Tracker (Simple Baseline)
+# Fallback Gaussian Baseline (Simple Reference - NOT a TrackerBase subclass)
 # ============================================================================
 
 
-class GaussianStepTracker(TrackerBase):
+class GaussianBaseline:
     """
-    A simple baseline tracker that models future incremental returns.
+    A simple baseline model for reference/comparison purposes.
+    
+    NOTE: This class does NOT inherit from TrackerBase and will NOT be
+    auto-discovered by the CrunchDAO Runner as a valid tracker.
+    The only valid tracker in this file is LSTMStepTracker.
 
     Uses LOG RETURNS internally for scale-invariant predictions:
         L = ln(P_t / P_{t-k}) ~ N(μ_L, σ_L²)
@@ -2794,11 +2805,17 @@ class GaussianStepTracker(TrackerBase):
     This is useful as a baseline comparison for more sophisticated models.
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, prices_store=None):
+        """
+        Initialize the baseline model.
+        
+        Args:
+            prices_store: Optional price data store (must be provided externally)
+        """
+        self.prices = prices_store
         self.resolution = 5 * 60  # 5 minutes
 
-    def predict(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
+    def predict(self, asset: str, horizon: int, step: int, past_prices: np.ndarray) -> List[Dict[str, Any]]:
         """
         Produce a sequence of incremental return distributions.
 
