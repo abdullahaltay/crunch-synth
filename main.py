@@ -2015,13 +2015,24 @@ class LSTMStepTracker(TrackerBase):
         Prioritizes GARCH-LSTM if available.
         """
         for asset in self.supported_assets:
-            # Try GARCH-LSTM first, then fall back to legacy LSTM
+            # Try GARCH-CEEMDAN-LSTM first, then GARCH-LSTM, then legacy LSTM
+            garch_ceemdan_path = self.model_dir / f"garch_ceemdan_lstm_{asset}.pt"
             garch_path = self.model_dir / f"garch_lstm_{asset}.pt"
             lstm_path = self.model_dir / f"lstm_{asset}.pt"
 
-            model_path = garch_path if garch_path.exists() else lstm_path
+            if garch_ceemdan_path.exists():
+                model_path = garch_ceemdan_path
+            elif garch_path.exists():
+                model_path = garch_path
+            elif lstm_path.exists():
+                model_path = lstm_path
+            else:
+                model_path = None
+                print(f"  [DEBUG] No model file found for {asset}")
+                print(f"    Checked: {garch_ceemdan_path}")
 
-            if model_path.exists():
+            if model_path is not None and model_path.exists():
+                print(f"  [DEBUG] Loading model from: {model_path}")
                 try:
                     checkpoint = torch.load(
                         model_path,
