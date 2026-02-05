@@ -1987,11 +1987,13 @@ class LSTMStepTracker(TrackerBase):
         self.crypto_assets = {"BTC", "SOL", "ETH"}
 
         # === TIMEOUT FALLBACK CONFIGURATION ===
-        # Track cumulative prediction time across all assets
-        # If approaching 35s limit, switch to fast Gaussian fallback
+        # Track cumulative prediction time PER ROUND (not across all rounds)
+        # A round = (asset, horizon) combination with multiple steps
+        # If approaching 35s limit within a round, switch to fast Gaussian fallback
         self._cumulative_predict_time = 0.0
         self._timeout_threshold = 35.0  # seconds - leave 5s margin for network latency
         self._fallback_mode = False  # Set to True when timeout risk detected
+        self._last_round_key: Optional[Tuple[str, int]] = None  # (asset, horizon) for round tracking
 
         # Load models at initialization (critical for 40s limit)
         print(f"Using device: {DEVICE}")
@@ -2197,6 +2199,15 @@ class LSTMStepTracker(TrackerBase):
         # Track prediction time to ensure we stay under 40s limit
         # (Network latency on Bittensor can reduce effective time)
         _predict_start = time.perf_counter()
+
+        # === ROUND DETECTION: Reset timer for new (asset, horizon) combination ===
+        # Each round = different asset or horizon = fresh timer
+        current_round_key = (asset, horizon)
+        if self._last_round_key != current_round_key:
+            # New round started - reset timer and fallback mode
+            self._cumulative_predict_time = 0.0
+            self._fallback_mode = False
+            self._last_round_key = current_round_key
 
         # === TIMEOUT FALLBACK CHECK ===
         # If cumulative time exceeds threshold, use fast Gaussian fallback
