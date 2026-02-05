@@ -292,7 +292,7 @@ def train_lstm_model(
     num_horizons: int = DEFAULT_NUM_HORIZONS,
     epochs: int = 100,
     batch_size: int = 1024,  # Larger batch for better GPU utilization
-    learning_rate: float = 0.0005,
+    learning_rate: float = 0.0001,  # Reduced from 0.0005 for deeper exploration
     save_dir: str = "resources",
     use_garch: bool = True,
     use_ceemdan: bool = True,
@@ -451,21 +451,58 @@ def train_lstm_model(
         Returns:
             Mean NLL loss across all horizons
         """
+        # === NaN/Inf Protection ===
+        # Replace NaN/Inf with safe defaults to prevent training crash
+        if torch.isnan(mu).any() or torch.isinf(mu).any():
+            mu = torch.nan_to_num(mu, nan=0.0, posinf=10.0, neginf=-10.0)
+        if torch.isnan(sigma).any() or torch.isinf(sigma).any():
+            sigma = torch.nan_to_num(sigma, nan=1.0, posinf=10.0, neginf=0.01)
+        if torch.isnan(nu).any() or torch.isinf(nu).any():
+            nu = torch.nan_to_num(nu, nan=4.0, posinf=100.0, neginf=2.1)
+        
+        # Ensure valid parameter ranges
+        sigma = torch.clamp(sigma, min=1e-6, max=100.0)
+        nu = torch.clamp(nu, min=2.01, max=100.0)  # nu > 2 for finite variance
+        
         # Use torch.distributions for proper Student-t log prob
         dist = torch.distributions.StudentT(df=nu, loc=mu, scale=sigma)
         nll = -dist.log_prob(targets)
+        
+        # Clamp loss to prevent extreme gradients
+        nll = torch.clamp(nll, min=-50.0, max=50.0)
         return nll.mean()
 
     # Optimizer with weight decay (L2 regularization) for better generalization
     # Increased weight_decay from 1e-4 to 1e-3 for stronger regularization
     # This prevents overfitting especially with complex architecture (128 hidden)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-3)
+
+    # === LEARNING RATE WARMUP for MDN training stability ===
+    # MDN mixture models can be unstable at the start due to:
+    # 1. Multiple heads (π, μ, σ, ν) competing during initialization
+    # 2. Softmax temperature sensitivity with randomly initialized weights
+    # 3. Log-probability computations that can produce extreme gradients
+    #
+    # Warmup strategy: Linear warmup for first `warmup_epochs` epochs
+    # Start at lr/10, linearly increase to full lr, then use ReduceLROnPlateau
+    warmup_epochs = 5
+    warmup_start_factor = 0.1  # Start at 10% of learning rate
+
+    def get_warmup_lr(epoch: int, base_lr: float) -> float:
+        """Compute learning rate with linear warmup."""
+        if epoch < warmup_epochs:
+            # Linear warmup: start_factor + (1 - start_factor) * (epoch / warmup_epochs)
+            warmup_factor = warmup_start_factor + (1 - warmup_start_factor) * (epoch / warmup_epochs)
+            return base_lr * warmup_factor
+        return base_lr
+
+    # ReduceLROnPlateau scheduler (applied AFTER warmup phase)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-6)
 
-    # === NEW: Early Stopping Configuration ===
+    # === Early Stopping Configuration ===
     # Stops training if Val CRPS doesn't improve for `patience` epochs
-    # This prevents overfitting observed after ~20 epochs in logs
-    early_stopping_patience = 15
+    # Increased patience from 15 to 30 to allow deeper exploration with lower LR
+    early_stopping_patience = 30
     epochs_without_improvement = 0
 
     # Training loop
@@ -473,6 +510,11 @@ def train_lstm_model(
     best_model_state = None
 
     for epoch in range(epochs):
+        # === WARMUP: Adjust learning rate during warmup phase ===
+        if epoch < warmup_epochs:
+            warmup_lr = get_warmup_lr(epoch, learning_rate)
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = warmup_lr
         # Training phase
         model.train()
         total_train_loss = 0
@@ -516,7 +558,9 @@ def train_lstm_model(
         avg_val_crps = np.mean(val_crps_list)
         avg_nu = avg_nu / len(val_dataloader)
 
-        scheduler.step(avg_val_crps)
+        # Only apply ReduceLROnPlateau scheduler AFTER warmup phase
+        if epoch >= warmup_epochs:
+            scheduler.step(avg_val_crps)
 
         if avg_val_crps < best_val_crps:
             best_val_crps = avg_val_crps
@@ -525,7 +569,7 @@ def train_lstm_model(
         else:
             epochs_without_improvement += 1
 
-        # === NEW: Early Stopping Check ===
+        # === Early Stopping Check ===
         if epochs_without_improvement >= early_stopping_patience:
             print(f"\n⚠ Early stopping triggered at epoch {epoch + 1}!")
             print(f"  No improvement in Val CRPS for {early_stopping_patience} epochs.")
@@ -535,8 +579,9 @@ def train_lstm_model(
         if (epoch + 1) % 10 == 0:
             current_lr = optimizer.param_groups[0]["lr"]
             best_marker = "*" if epochs_without_improvement == 0 else ""
+            warmup_marker = " [WARMUP]" if epoch < warmup_epochs else ""
             print(
-                f"Epoch {epoch + 1:3d}/{epochs} | "
+                f"Epoch {epoch + 1:3d}/{epochs} |{warmup_marker} "
                 f"Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | "
                 f"Val CRPS: {avg_val_crps:.4f}{best_marker} | ν={avg_nu:.1f} | "
                 f"LR: {current_lr:.6f} | ES: {epochs_without_improvement}/{early_stopping_patience}"
@@ -643,14 +688,25 @@ def main():
     parser.add_argument("--no-ceemdan", action="store_true", help="Disable CEEMDAN preprocessing")
     parser.add_argument("--no-garch", action="store_true", help="Train legacy LSTM without GARCH")
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
-    parser.add_argument("--days", type=int, default=180, help="Days of historical data")
+    parser.add_argument("--days", type=int, default=360, help="Days of historical data")
+    parser.add_argument("--asset", type=str, default=None, help="Train only specific asset (e.g., BTC, XAUT)")
     args = parser.parse_args()
 
     use_garch = not args.no_garch
     use_ceemdan = not args.no_ceemdan
 
     # Supported assets from CrunchDAO Synth competition
-    assets = ["BTC", "SOL", "ETH", "XAUT", "SPYX", "NVDAX", "TSLAX", "AAPLX", "GOOGLX"]
+    all_assets = ["BTC", "SOL", "ETH", "XAUT", "SPYX", "NVDAX", "TSLAX", "AAPLX", "GOOGLX"]
+    
+    # Filter to specific asset if --asset is provided
+    if args.asset:
+        if args.asset.upper() in all_assets:
+            assets = [args.asset.upper()]
+        else:
+            print(f"⚠ Unknown asset: {args.asset}. Available: {all_assets}")
+            return
+    else:
+        assets = all_assets
 
     # Number of days of historical data to fetch for training
     training_days = args.days
@@ -702,6 +758,10 @@ def main():
             continue
 
         # Train model with log returns (CEEMDAN is done inside train_lstm_model now)
+        # XAUT (Gold): Use fewer IMFs (3) due to smoother, less noisy signal
+        # This prevents CEEMDAN from overfitting to spurious high-frequency noise
+        asset_num_imfs = 3 if asset == "XAUT" else 6
+
         train_lstm_model(
             log_returns,
             asset,
@@ -710,6 +770,7 @@ def main():
             use_garch=use_garch,
             use_ceemdan=use_ceemdan,
             epochs=args.epochs,
+            num_imfs=asset_num_imfs,
         )
 
     print("\n" + "=" * 60)

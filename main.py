@@ -584,6 +584,317 @@ IMFAttention = HierarchicalIMFAttention
 
 
 # ============================================================================
+# Mixture Density Network (MDN) Head - Multi-Modal Distribution Modeling
+# ============================================================================
+
+
+class MixtureDensityHead(nn.Module):
+    """
+    Mixture Density Network head for multi-modal distribution prediction.
+
+    Instead of predicting a single (μ, σ, ν), MDN predicts K mixture components:
+    - π_k: mixing weights (sum to 1)
+    - μ_k: component means
+    - σ_k: component standard deviations
+    - ν_k: component degrees of freedom (for Student-t)
+
+    This is particularly effective for assets like XAUT (gold) that exhibit
+    distinct market regimes:
+    1. Normal trading (low vol, mean-reverting)
+    2. Safe-haven rallies (positive skew during crises)
+    3. Selloffs (negative skew during risk-on)
+
+    The MDN learns to allocate probability mass across these regimes.
+
+    Architecture:
+        hidden_state -> [π_head, μ_head, σ_head, ν_head] -> K components each
+
+    Loss: Negative log-likelihood of mixture:
+        -log(Σ_k π_k * p(y | μ_k, σ_k, ν_k))
+
+    IMPROVEMENTS:
+    - Variance cap for low-ν components (ν < 4) to prevent artificial sigma inflation
+    - Asset-specific temperature scaling (0.5 for crypto, 0.8 for stable assets like XAUT)
+    - Mode selection option for better CRPS on certain assets
+    """
+
+    def __init__(
+        self,
+        hidden_size: int = 64,
+        num_horizons: int = 48,
+        num_components: int = 3,  # K mixture components
+        min_sigma: float = 1e-4,
+        max_sigma: float = 10.0,
+        temperature: float = 0.5,  # NEW: Configurable temperature for softmax
+        variance_cap_nu_threshold: float = 4.0,  # NEW: ν threshold for variance cap
+        variance_cap_multiplier: float = 10.0,  # NEW: Max variance multiplier for low-ν
+    ):
+        super().__init__()
+
+        self.hidden_size = hidden_size
+        self.num_horizons = num_horizons
+        self.num_components = num_components
+        self.min_sigma = min_sigma
+        self.max_sigma = max_sigma
+        self.temperature = temperature  # NEW: Configurable softmax temperature
+        self.variance_cap_nu_threshold = variance_cap_nu_threshold  # NEW: ν threshold
+        self.variance_cap_multiplier = variance_cap_multiplier  # NEW: Max variance multiplier
+
+        # Output size per horizon: K * (π + μ + σ + ν) = K * 4
+        # But π is shared across components (softmax), so: K + K + K + K = 4K
+
+        # Mixing weights (π): softmax over K components
+        self.fc_pi = nn.Linear(hidden_size, num_horizons * num_components)
+
+        # Component means (μ): one per component per horizon
+        self.fc_mu = nn.Linear(hidden_size, num_horizons * num_components)
+
+        # Component log-sigmas: ensures positivity
+        self.fc_log_sigma = nn.Linear(hidden_size, num_horizons * num_components)
+
+        # Component log-nu: Student-t degrees of freedom
+        self.fc_log_nu = nn.Linear(hidden_size, num_horizons * num_components)
+
+        # === Regime-specific initialization ===
+        # Initialize components to capture different regimes:
+        # Component 0: Normal trading (small sigma, high nu ~ Gaussian)
+        # Component 1: Crisis/Rally (medium sigma, medium nu)
+        # Component 2: Extreme moves (large sigma, low nu ~ fat tails)
+        self._init_regime_weights()
+
+    def _init_regime_weights(self):
+        """Initialize weights to encourage regime separation."""
+        with torch.no_grad():
+            # Bias mu components to spread out
+            # Component 0: centered (normal)
+            # Component 1: slightly positive (rally)
+            # Component 2: slightly negative (selloff)
+            mu_bias = torch.zeros(self.num_horizons * self.num_components)
+            for h in range(self.num_horizons):
+                mu_bias[h * self.num_components + 0] = 0.0  # Normal
+                mu_bias[h * self.num_components + 1] = 0.02  # Rally bias
+                mu_bias[h * self.num_components + 2] = -0.02  # Selloff bias
+            self.fc_mu.bias.copy_(mu_bias)
+
+            # Bias sigma components for different volatility regimes
+            log_sigma_bias = torch.zeros(self.num_horizons * self.num_components)
+            for h in range(self.num_horizons):
+                log_sigma_bias[h * self.num_components + 0] = -3.0  # Low vol (normal)
+                log_sigma_bias[h * self.num_components + 1] = -2.0  # Medium vol
+                log_sigma_bias[h * self.num_components + 2] = -1.0  # High vol (extreme)
+            self.fc_log_sigma.bias.copy_(log_sigma_bias)
+
+            # Bias nu for tail thickness
+            log_nu_bias = torch.zeros(self.num_horizons * self.num_components)
+            for h in range(self.num_horizons):
+                log_nu_bias[h * self.num_components + 0] = 3.0  # High nu (Gaussian-like)
+                log_nu_bias[h * self.num_components + 1] = 1.5  # Medium nu
+                log_nu_bias[h * self.num_components + 2] = 0.5  # Low nu (fat tails)
+            self.fc_log_nu.bias.copy_(log_nu_bias)
+
+    def forward(self, hidden: torch.Tensor) -> tuple:
+        """
+        Forward pass through MDN head.
+
+        Args:
+            hidden: LSTM hidden state, shape (batch, hidden_size)
+
+        Returns:
+            pi: Mixing weights, shape (batch, num_horizons, num_components)
+            mu: Component means, shape (batch, num_horizons, num_components)
+            sigma: Component stds, shape (batch, num_horizons, num_components)
+            nu: Component DoFs, shape (batch, num_horizons, num_components)
+        """
+        batch_size = hidden.shape[0]
+        K = self.num_components
+        H = self.num_horizons
+
+        # Mixing weights with temperature-scaled softmax
+        # Lower temperature = more peaked distribution (stronger regime selection)
+        pi_logits = self.fc_pi(hidden)  # (batch, H * K)
+        pi_logits = pi_logits.view(batch_size, H, K)
+        pi = torch.softmax(pi_logits / self.temperature, dim=-1)  # Configurable temperature
+
+        # Component means
+        mu = self.fc_mu(hidden).view(batch_size, H, K)
+
+        # Component sigmas (positive, bounded)
+        log_sigma = self.fc_log_sigma(hidden).view(batch_size, H, K)
+        sigma = torch.clamp(torch.nn.functional.softplus(log_sigma) + self.min_sigma, max=self.max_sigma)
+
+        # Component nu (degrees of freedom > 2.1)
+        log_nu = self.fc_log_nu(hidden).view(batch_size, H, K)
+        nu = torch.clamp(torch.nn.functional.softplus(log_nu) + 2.1, min=2.1, max=30.0)
+
+        return pi, mu, sigma, nu
+
+    def sample(self, hidden: torch.Tensor, n_samples: int = 1) -> torch.Tensor:
+        """
+        Sample from the mixture distribution.
+
+        Args:
+            hidden: LSTM hidden state
+            n_samples: Number of samples to draw
+
+        Returns:
+            samples: Shape (batch, num_horizons, n_samples)
+        """
+        pi, mu, sigma, nu = self.forward(hidden)
+        batch_size = hidden.shape[0]
+
+        # Sample component indices from categorical(π)
+        component_idx = torch.multinomial(
+            pi.view(-1, self.num_components), num_samples=n_samples, replacement=True
+        ).view(batch_size, self.num_horizons, n_samples)
+
+        # Gather parameters for selected components
+        # Expand for n_samples
+        mu_expanded = mu.unsqueeze(-1).expand(-1, -1, -1, n_samples)
+        sigma_expanded = sigma.unsqueeze(-1).expand(-1, -1, -1, n_samples)
+        nu_expanded = nu.unsqueeze(-1).expand(-1, -1, -1, n_samples)
+
+        component_idx_expanded = component_idx.unsqueeze(2)
+
+        mu_selected = torch.gather(mu_expanded, 2, component_idx_expanded).squeeze(2)
+        sigma_selected = torch.gather(sigma_expanded, 2, component_idx_expanded).squeeze(2)
+        nu_selected = torch.gather(nu_expanded, 2, component_idx_expanded).squeeze(2)
+
+        # Sample from Student-t
+        student_t = torch.distributions.StudentT(df=nu_selected, loc=mu_selected, scale=sigma_selected)
+        samples = student_t.rsample()
+
+        return samples
+
+    def mixture_nll_loss(
+        self,
+        pi: torch.Tensor,
+        mu: torch.Tensor,
+        sigma: torch.Tensor,
+        nu: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute negative log-likelihood of mixture.
+
+        NLL = -log(Σ_k π_k * p(y | μ_k, σ_k, ν_k))
+
+        Uses log-sum-exp trick for numerical stability.
+
+        Args:
+            pi: Mixing weights (batch, H, K)
+            mu: Component means (batch, H, K)
+            sigma: Component stds (batch, H, K)
+            nu: Component DoFs (batch, H, K)
+            targets: Target values (batch, H)
+
+        Returns:
+            Mean NLL loss
+        """
+        # Expand targets for K components
+        targets_expanded = targets.unsqueeze(-1)  # (batch, H, 1)
+
+        # Compute log-probability for each component
+        student_t = torch.distributions.StudentT(df=nu, loc=mu, scale=sigma)
+        log_prob = student_t.log_prob(targets_expanded)  # (batch, H, K)
+
+        # Add log mixing weights
+        log_pi = torch.log(pi + 1e-10)
+        log_weighted_prob = log_prob + log_pi  # (batch, H, K)
+
+        # Log-sum-exp over components
+        log_mixture_prob = torch.logsumexp(log_weighted_prob, dim=-1)  # (batch, H)
+
+        # Negative log-likelihood
+        nll = -log_mixture_prob.mean()
+
+        return nll
+
+    def get_effective_params(
+        self,
+        pi: torch.Tensor,
+        mu: torch.Tensor,
+        sigma: torch.Tensor,
+        nu: torch.Tensor,
+        use_mode_selection: bool = False,
+    ) -> tuple:
+        """
+        Compute effective (μ, σ, ν) from mixture for compatibility with existing code.
+
+        Uses mixture mean and variance formulas:
+            E[X] = Σ_k π_k * μ_k
+            Var[X] = Σ_k π_k * (σ_k² * ν_k/(ν_k-2) + μ_k²) - E[X]²
+
+        Effective ν is computed as weighted harmonic mean (conservative).
+
+        NEW: Variance cap for low-ν components (ν < 4)
+            When ν is close to 2, the factor ν/(ν-2) explodes (e.g., 2.1/0.1 = 21).
+            This causes artificial sigma inflation. We cap the variance multiplier
+            for components with ν < variance_cap_nu_threshold.
+
+        NEW: Mode selection option (use_mode_selection=True)
+            Instead of mixture averaging, select the highest-weight component.
+            Useful for assets like XAUT with distinct regimes where
+            averaging blurs the prediction.
+
+        Args:
+            pi, mu, sigma, nu: Mixture parameters
+            use_mode_selection: If True, return params of highest-weight component
+
+        Returns:
+            mu_eff, sigma_eff, nu_eff: Effective single-distribution params
+        """
+        # === MODE SELECTION: Use highest-weight component instead of mixture ===
+        if use_mode_selection:
+            # Find component with highest weight for each (batch, horizon)
+            max_idx = pi.argmax(dim=-1)  # (batch, H)
+            batch_size, H, K = pi.shape
+
+            # Gather parameters from the selected component
+            batch_indices = torch.arange(batch_size, device=pi.device).unsqueeze(1).expand(-1, H)
+            horizon_indices = torch.arange(H, device=pi.device).unsqueeze(0).expand(batch_size, -1)
+
+            mu_eff = mu[batch_indices, horizon_indices, max_idx]
+            sigma_eff = sigma[batch_indices, horizon_indices, max_idx]
+            nu_eff = nu[batch_indices, horizon_indices, max_idx]
+
+            return mu_eff, sigma_eff, torch.clamp(nu_eff, min=2.1, max=30.0)
+
+        # === MIXTURE AVERAGING with variance cap ===
+        # Mixture mean
+        mu_eff = (pi * mu).sum(dim=-1)  # (batch, H)
+
+        # Mixture variance (using Student-t variance = scale² * ν/(ν-2))
+        # Clip nu to avoid division by zero
+        nu_safe = torch.clamp(nu, min=2.1)
+
+        # === VARIANCE CAP for low-ν components ===
+        # When ν < threshold, cap the variance multiplier to prevent explosion
+        # Normal case: var_mult = ν/(ν-2), e.g., ν=4 → 4/2=2, ν=10 → 10/8=1.25
+        # Problem case: ν=2.1 → 2.1/0.1=21 (huge!)
+        # Solution: Cap var_mult at variance_cap_multiplier for low-ν components
+        var_mult = nu_safe / (nu_safe - 2)
+        low_nu_mask = nu_safe < self.variance_cap_nu_threshold
+        var_mult = torch.where(low_nu_mask, torch.clamp(var_mult, max=self.variance_cap_multiplier), var_mult)
+
+        component_var = sigma**2 * var_mult
+
+        # Total variance = E[Var] + Var[E]
+        expected_var = (pi * component_var).sum(dim=-1)
+        expected_mu_sq = (pi * mu**2).sum(dim=-1)
+        variance_of_mean = expected_mu_sq - mu_eff**2
+        total_var = expected_var + variance_of_mean
+
+        sigma_eff = torch.sqrt(total_var + 1e-8)
+
+        # Effective nu: weighted harmonic mean (more conservative)
+        # Harmonic mean gives lower value, preserving fat tails
+        nu_harmonic = 1.0 / (pi / nu_safe).sum(dim=-1)
+        nu_eff = torch.clamp(nu_harmonic, min=2.1, max=30.0)
+
+        return mu_eff, sigma_eff, nu_eff
+
+
+# ============================================================================
 # Cross-Asset Attention Module
 # ============================================================================
 
@@ -1004,14 +1315,16 @@ class CEEMDANFeatureExtractor:
 
 class GARCHLSTMModel(nn.Module):
     """
-    GARCH-CEEMDAN Enhanced Multi-Horizon LSTM model.
+    GARCH-CEEMDAN Enhanced Multi-Horizon LSTM model with optional MDN head.
 
     Architecture:
     1. Input: Either raw returns OR pre-computed IMFs
     2. If use_ceemdan: IMFs are expected as input (6 features)
     3. GARCH layer computes conditional volatility from RAW returns
     4. LSTM receives [imf1, ..., imf6, normalized_volatility] as 7D input
-    5. Multi-horizon output heads predict (μ, σ, ν) for each forecast horizon
+    5. Output heads predict distribution parameters:
+       - Standard mode: (μ, σ, ν) for each forecast horizon
+       - MDN mode: K mixture components, each with (π, μ, σ, ν)
 
     The CEEMDAN decomposition provides:
     - IMF1-2: High-frequency noise/microstructure
@@ -1021,9 +1334,8 @@ class GARCHLSTMModel(nn.Module):
     The GARCH component captures volatility clustering independently.
 
     For H horizons, outputs:
-        - mu: (batch, H) - mean for each horizon
-        - sigma: (batch, H) - std for each horizon
-        - nu: (batch, H) - Student-t degrees of freedom (if return_nu=True)
+        - Standard: mu, sigma, nu each (batch, H)
+        - MDN: pi, mu, sigma, nu each (batch, H, K) where K=num_components
     """
 
     def __init__(
@@ -1037,11 +1349,12 @@ class GARCHLSTMModel(nn.Module):
         norm_std: float = 1.0,
         use_ceemdan: bool = False,
         num_imfs: int = 6,
-        derivative_weight: float = 1.0,  # NEW: asset-specific derivative emphasis
+        derivative_weight: float = 1.0,
+        use_mdn: bool = False,  # NEW: Enable Mixture Density Network
+        num_mdn_components: int = 3,  # NEW: Number of mixture components
     ):
         super().__init__()
 
-        self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.num_horizons = num_horizons
         self.use_cross_attention = use_cross_attention
@@ -1218,8 +1531,15 @@ class GARCHLSTMModel(nn.Module):
             # Pad first timestep with zeros to maintain sequence length
             raw_diff = torch.cat([torch.zeros_like(raw_diff[:, :1, :]), raw_diff], dim=1)
             # Aggregate raw velocities: high-freq and low-freq
-            raw_hf_vel = raw_diff[:, :, :3].mean(dim=-1)  # IMF1-3 raw momentum
-            raw_lf_vel = raw_diff[:, :, 3:].mean(dim=-1)  # IMF4-6 raw trend velocity
+            # Handle case where num_imfs < 6 (e.g., XAUT uses 3 IMFs)
+            actual_num_imfs = imfs.shape[-1]
+            hf_split = min(3, actual_num_imfs)  # First 3 IMFs (or fewer if not available)
+            raw_hf_vel = raw_diff[:, :, :hf_split].mean(dim=-1)  # High-freq raw momentum
+            if actual_num_imfs > 3:
+                raw_lf_vel = raw_diff[:, :, 3:].mean(dim=-1)  # IMF4-6 raw trend velocity
+            else:
+                # When only 3 IMFs, use the last IMF as low-freq proxy
+                raw_lf_vel = raw_diff[:, :, -1]  # Last IMF as trend velocity
 
             # === Per-IMF Kalman Filter ===
             # Apply Kalman filtering to EACH IMF independently
@@ -1228,31 +1548,58 @@ class GARCHLSTMModel(nn.Module):
 
             # Use smoothed IMFs as main features (noise reduced)
             # Aggregate velocities: mean of high-freq (momentum) and low-freq (trend direction)
-            high_freq_vel = imf_velocities[:, :, :3].mean(dim=-1)  # IMF1-3 momentum (smoothed)
-            low_freq_vel = imf_velocities[:, :, 3:].mean(dim=-1)  # IMF4-6 trend direction (smoothed)
+            # Handle case where num_imfs < 6 (e.g., XAUT uses 3 IMFs)
+            high_freq_vel = imf_velocities[:, :, :hf_split].mean(dim=-1)  # High-freq momentum (smoothed)
+            if actual_num_imfs > 3:
+                low_freq_vel = imf_velocities[:, :, 3:].mean(dim=-1)  # IMF4-6 trend direction (smoothed)
+            else:
+                low_freq_vel = imf_velocities[:, :, -1]  # Last IMF as trend velocity
 
             # === NEW: Aggregate accelerations for lag compensation ===
             # Acceleration captures "change in momentum" - critical for detecting reversals
             # that the smoothed position signal would miss due to Kalman lag
-            high_freq_accel = imf_accels[:, :, :3].mean(dim=-1)  # IMF1-3 acceleration
-            low_freq_accel = imf_accels[:, :, 3:].mean(dim=-1)  # IMF4-6 acceleration
+            high_freq_accel = imf_accels[:, :, :hf_split].mean(dim=-1)  # High-freq acceleration
+            if actual_num_imfs > 3:
+                low_freq_accel = imf_accels[:, :, 3:].mean(dim=-1)  # IMF4-6 acceleration
+            else:
+                low_freq_accel = imf_accels[:, :, -1]  # Last IMF as trend acceleration
 
-            # Normalize Kalman features
-            hf_vel_std = high_freq_vel.std() + 1e-8
-            lf_vel_std = low_freq_vel.std() + 1e-8
-            hf_accel_std = high_freq_accel.std() + 1e-8
-            lf_accel_std = low_freq_accel.std() + 1e-8
+            # === ROBUST NORMALIZATION: Handle edge cases to prevent NaN ===
+            # Use a larger epsilon and clamp extreme values to prevent numerical instability
+            EPS = 1e-6
+            MAX_NORMALIZED_VALUE = 10.0  # Clamp normalized values to prevent explosion
 
-            normalized_hf_velocity = high_freq_vel / hf_vel_std
-            normalized_lf_velocity = low_freq_vel / lf_vel_std
-            normalized_hf_accel = high_freq_accel / hf_accel_std
-            normalized_lf_accel = low_freq_accel / lf_accel_std
+            # Normalize Kalman features with robust statistics
+            hf_vel_std = high_freq_vel.std() + EPS
+            lf_vel_std = low_freq_vel.std() + EPS
+            hf_accel_std = high_freq_accel.std() + EPS
+            lf_accel_std = low_freq_accel.std() + EPS
 
-            # === NEW: Normalize raw velocities ===
-            raw_hf_std = raw_hf_vel.std() + 1e-8
-            raw_lf_std = raw_lf_vel.std() + 1e-8
-            normalized_raw_hf_vel = raw_hf_vel / raw_hf_std
-            normalized_raw_lf_vel = raw_lf_vel / raw_lf_std
+            normalized_hf_velocity = torch.clamp(
+                high_freq_vel / hf_vel_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE
+            )
+            normalized_lf_velocity = torch.clamp(low_freq_vel / lf_vel_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE)
+            normalized_hf_accel = torch.clamp(
+                high_freq_accel / hf_accel_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE
+            )
+            normalized_lf_accel = torch.clamp(
+                low_freq_accel / lf_accel_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE
+            )
+
+            # === Normalize raw velocities with same robustness ===
+            raw_hf_std = raw_hf_vel.std() + EPS
+            raw_lf_std = raw_lf_vel.std() + EPS
+            normalized_raw_hf_vel = torch.clamp(raw_hf_vel / raw_hf_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE)
+            normalized_raw_lf_vel = torch.clamp(raw_lf_vel / raw_lf_std, -MAX_NORMALIZED_VALUE, MAX_NORMALIZED_VALUE)
+
+            # === NaN SAFETY: Replace any NaN values with zeros ===
+            # This can happen if input IMFs contain NaN from CEEMDAN decomposition
+            normalized_hf_velocity = torch.nan_to_num(normalized_hf_velocity, nan=0.0)
+            normalized_lf_velocity = torch.nan_to_num(normalized_lf_velocity, nan=0.0)
+            normalized_hf_accel = torch.nan_to_num(normalized_hf_accel, nan=0.0)
+            normalized_lf_accel = torch.nan_to_num(normalized_lf_accel, nan=0.0)
+            normalized_raw_hf_vel = torch.nan_to_num(normalized_raw_hf_vel, nan=0.0)
+            normalized_raw_lf_vel = torch.nan_to_num(normalized_raw_lf_vel, nan=0.0)
 
             # Stack features: [smoothed_imfs, volatility, hf_vel, lf_vel, hf_accel, lf_accel, raw_hf, raw_lf]
             features = torch.cat(
@@ -1603,6 +1950,49 @@ class LSTMStepTracker(TrackerBase):
         # All supported assets
         self.supported_assets = list(set(self.supported_assets_24h + self.supported_assets_1h))
 
+        # === ASSET-SPECIFIC TEMPERATURE SCALING ===
+        # Lower temperature = more peaked softmax = stronger regime selection
+        # Crypto assets (volatile): 0.5 for sharper regime switching
+        # Stable assets like XAUT (gold): 0.8 for smoother blending
+        self.asset_temperatures = {
+            "BTC": 0.5,
+            "SOL": 0.5,
+            "ETH": 0.5,
+            "XAUT": 0.8,  # Gold is more stable, needs smoother regime blending
+            "SPYX": 0.6,  # Index ETF
+            "NVDAX": 0.5,  # High volatility tech stock
+            "TSLAX": 0.5,  # High volatility tech stock
+            "AAPLX": 0.6,  # More stable tech stock
+            "GOOGLX": 0.6,  # More stable tech stock
+        }
+
+        # === MODE SELECTION ASSETS ===
+        # Assets that benefit from mode selection (highest-weight component)
+        # instead of mixture averaging. Useful for assets with distinct regimes.
+        self.mode_selection_assets = {"XAUT"}  # Gold has distinct safe-haven regimes
+
+        # === CALM ASSETS: No asymmetric crash component ===
+        # These assets don't need the crash skew component (double-counting risk)
+        # Student-t fat tails are sufficient for them
+        self.calm_assets = {"XAUT", "SPYX", "AAPLX", "GOOGLX"}
+
+        # === MINIMUM NU ASSETS: Force higher nu for stable assets ===
+        # Prevents over-pessimistic tails for calm assets like gold and indices
+        self.minimum_nu_assets = {
+            "XAUT": 10.0,  # Gold: stable, no extreme tails needed
+            "SPYX": 10.0,  # S&P 500 index: volatility-targeted
+        }
+
+        # === CRYPTO ASSETS: Full asymmetric crash component allowed ===
+        self.crypto_assets = {"BTC", "SOL", "ETH"}
+
+        # === TIMEOUT FALLBACK CONFIGURATION ===
+        # Track cumulative prediction time across all assets
+        # If approaching 35s limit, switch to fast Gaussian fallback
+        self._cumulative_predict_time = 0.0
+        self._timeout_threshold = 35.0  # seconds - leave 5s margin for network latency
+        self._fallback_mode = False  # Set to True when timeout risk detected
+
         # Load models at initialization (critical for 40s limit)
         print(f"Using device: {DEVICE}")
         self._load_models()
@@ -1808,6 +2198,98 @@ class LSTMStepTracker(TrackerBase):
         # (Network latency on Bittensor can reduce effective time)
         _predict_start = time.perf_counter()
 
+        # === TIMEOUT FALLBACK CHECK ===
+        # If cumulative time exceeds threshold, use fast Gaussian fallback
+        if self._cumulative_predict_time > self._timeout_threshold:
+            if not self._fallback_mode:
+                print(
+                    f"⚠ TIMEOUT RISK: Cumulative time {self._cumulative_predict_time:.1f}s > {self._timeout_threshold}s"
+                )
+                print("   Switching to fast Gaussian fallback for remaining assets")
+                self._fallback_mode = True
+            return self._fast_gaussian_fallback(asset, horizon, step)
+
+        try:
+            return self._predict_full(asset, horizon, step, _predict_start)
+        except Exception as e:
+            # On any error, fall back to simple Gaussian
+            print(f"⚠ Prediction error for {asset}: {e}")
+            print("   Using Gaussian fallback")
+            return self._fast_gaussian_fallback(asset, horizon, step)
+        finally:
+            # Update cumulative time
+            _elapsed = time.perf_counter() - _predict_start
+            self._cumulative_predict_time += _elapsed
+
+    def _fast_gaussian_fallback(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
+        """
+        Fast Gaussian fallback when timeout risk is detected.
+
+        Uses simple historical statistics without LSTM/GARCH/CEEMDAN.
+        Much faster but less accurate - only used under time pressure.
+        """
+        price_points = self.prices.get_prices(asset, days=3, resolution=self.resolution)
+
+        if not price_points:
+            return []
+
+        past_times, past_prices = zip(*price_points)
+        past_prices = np.array(past_prices)
+        last_price = float(past_prices[-1])
+
+        if last_price <= 0:
+            return []
+
+        valid_mask = past_prices[:-1] > 0
+        log_returns = np.log(past_prices[1:][valid_mask] / past_prices[:-1][valid_mask])
+        log_returns = log_returns[np.isfinite(log_returns)]
+
+        if len(log_returns) == 0:
+            return []
+
+        mu_L = float(np.mean(log_returns))
+        sigma_L = float(np.std(log_returns))
+        if sigma_L <= 0:
+            sigma_L = 1e-6
+
+        num_segments = horizon // step
+        distributions = []
+
+        for k in range(1, num_segments + 1):
+            scale_factor = step / self.resolution
+            mu_L_scaled = scale_factor * mu_L
+            sigma_L_scaled = np.sqrt(scale_factor) * sigma_L
+
+            # Simple Student-t with moderate nu (safer than pure Gaussian)
+            loc = float(last_price * mu_L_scaled)
+            scale = float(last_price * max(sigma_L_scaled, 1e-8))
+            df = 10.0  # Moderate fat tails
+
+            distributions.append(
+                {
+                    "step": k * step,
+                    "type": "mixture",
+                    "components": [
+                        {
+                            "density": {
+                                "type": "builtin",
+                                "name": "t",
+                                "params": {"df": df, "loc": loc, "scale": scale},
+                            },
+                            "weight": 1,
+                        }
+                    ],
+                }
+            )
+
+        return distributions
+
+    def _predict_full(self, asset: str, horizon: int, step: int, _predict_start: float) -> List[Dict[str, Any]]:
+        """
+        Full prediction with LSTM/GARCH/CEEMDAN.
+
+        This is the main prediction logic, extracted for timeout handling.
+        """
         # Retrieve recent historical prices using TrackerBase's prices store
         # Resolution: 5 minutes (300s) - must be a multiple of 60s
         price_points = self.prices.get_prices(asset, days=3, resolution=self.resolution)
@@ -1923,6 +2405,17 @@ class LSTMStepTracker(TrackerBase):
             df = float(max(2.1, nu_val))
             sigma_L_safe = max(sigma_L_scaled, 1e-8)
 
+            # === MINIMUM NU BARRIER for calm assets ===
+            # XAUT and SPYX don't need extreme fat tails (nu~2-4)
+            # Force higher nu to prevent over-pessimistic variance inflation
+            if asset in self.minimum_nu_assets:
+                min_nu = self.minimum_nu_assets[asset]
+                df = max(df, min_nu)
+
+            # === MODE SELECTION: Use highest-weight component for XAUT ===
+            # This avoids blurred predictions from mixture averaging
+            use_mode_selection = asset in self.mode_selection_assets
+
             # === NU-ADJUSTED SCALE CORRECTION ===
             # Pure moment matching: scale_factor = sqrt((nu-2)/nu)
             # But this shrinks scale too much for low nu, missing extreme events.
@@ -2008,12 +2501,19 @@ class LSTMStepTracker(TrackerBase):
             # In calm markets, Student-t fat tails are sufficient - adding crash
             # component would cause "double counting" and over-pessimistic forecasts.
             #
+            # CRITICAL FIX: Disable asymmetric for calm assets (XAUT, SPYX, AAPLX, GOOGLX)
+            # These assets don't exhibit the same crash dynamics as crypto.
+            # Using asymmetric mixture on them causes "double-counting" with MDN regimes.
+            #
             # Gate conditions:
-            # 1. GARCH volatility elevated (vol_ratio > 1.5)
-            # 2. Predicted volatility high (sigma_L > 0.02)
-            # 3. Fat tails expected (nu < 10)
+            # 1. Asset is crypto (BTC, SOL, ETH) - NOT calm assets
+            # 2. GARCH volatility elevated (vol_ratio > 1.5)
+            # 3. Predicted volatility high (sigma_L > 0.02)
+            # 4. Fat tails expected (nu < 10)
+            is_crypto_asset = asset in self.crypto_assets
             use_asymmetric = (
-                garch_vol_elevated  # GARCH gate: volatility spike detected
+                is_crypto_asset  # NEW: Only for crypto assets
+                and garch_vol_elevated  # GARCH gate: volatility spike detected
                 and sigma_L_safe > 0.02  # High predicted vol
                 and df < 10  # Fat tails expected (not near-Gaussian)
             )
