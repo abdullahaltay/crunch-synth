@@ -1,12 +1,11 @@
 """
-CrunchDAO Synth Competition - CRPS-Optimized Gaussian Mixture Tracker.
+CrunchDAO Synth Competition - CRPS-Optimized Student-t Tracker.
 
-This tracker is designed for Synth's 7-day rolling CRPS leaderboard:
-- Horizon-specific calibration (1h and 24h)
-- Asset x horizon volatility calibration
-- Two-component Gaussian mixtures for heavier tails
-- Regime-adaptive volatility scaling
-- Robust fallback outputs (never returns invalid/empty forecasts)
+Student-t distribution version for better tail modeling:
+- Heavy-tailed distributions for crypto volatility
+- Asset x horizon degrees-of-freedom calibration
+- Single distribution (simpler than mixture)
+- Robust CRPS optimization
 """
 
 from dataclasses import dataclass
@@ -14,13 +13,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy import special
-
 from crunch_synth import TrackerBase
+from scipy import special, stats
 
 try:
     from crunch_synth import pricedb
-except Exception:  # pragma: no cover - runtime fallback only
+except Exception:  # pragma: no cover
     pricedb = None
 
 
@@ -42,48 +40,48 @@ ROUND_STEPS: Dict[str, List[int]] = {
 }
 
 HORIZON_ROUND_WEIGHT: Dict[str, float] = {
-    "1h": 6.0,   # every 12 minutes
-    "24h": 1.0,  # every 60 minutes
+    "1h": 6.0,
+    "24h": 1.0,
 }
 
-ASSET_GARCH_PRIORS: Dict[str, Dict[str, float]] = {
-    "BTC": {"alpha": 0.10, "beta": 0.86},
-    "SOL": {"alpha": 0.12, "beta": 0.84},
-    "ETH": {"alpha": 0.10, "beta": 0.86},
-    "XAUT": {"alpha": 0.06, "beta": 0.92},
-    "SPYX": {"alpha": 0.05, "beta": 0.93},
-    "NVDAX": {"alpha": 0.08, "beta": 0.90},
-    "TSLAX": {"alpha": 0.10, "beta": 0.88},
-    "AAPLX": {"alpha": 0.07, "beta": 0.91},
-    "GOOGLX": {"alpha": 0.07, "beta": 0.91},
+# Default degrees of freedom for Student-t
+# Lower df = heavier tails (more extreme events expected)
+ASSET_DF_PRIORS: Dict[str, Dict[str, float]] = {
+    "BTC": {"1h": 4.0, "24h": 5.0},
+    "SOL": {"1h": 3.5, "24h": 4.5},  # More volatile
+    "ETH": {"1h": 4.0, "24h": 5.0},
+    "XAUT": {"1h": 6.0, "24h": 8.0},  # Less volatile, closer to normal
+    "SPYX": {"1h": 7.0, "24h": 10.0},
+    "NVDAX": {"1h": 5.0, "24h": 6.0},
+    "TSLAX": {"1h": 4.5, "24h": 5.5},
+    "AAPLX": {"1h": 6.0, "24h": 7.0},
+    "GOOGLX": {"1h": 6.0, "24h": 7.0},
 }
 
 DEFAULT_PARAMS = {
     "1h": {
         "mean_shrinkage": 0.10,
-        "sigma_multiplier": 1.20,
-        "horizon_slope": 0.020,
-        "tail_weight": 0.08,
-        "tail_sigma_mult": 2.40,
+        "sigma_multiplier": 1.15,
+        "horizon_slope": 0.015,
+        "df": 4.5,
         "regime_beta": 0.50,
     },
     "24h": {
         "mean_shrinkage": 0.20,
-        "sigma_multiplier": 1.15,
-        "horizon_slope": 0.010,
-        "tail_weight": 0.06,
-        "tail_sigma_mult": 2.10,
+        "sigma_multiplier": 1.10,
+        "horizon_slope": 0.008,
+        "df": 6.0,
         "regime_beta": 0.35,
     },
 }
+
 
 @dataclass(frozen=True)
 class HorizonParams:
     mean_shrinkage: float
     sigma_multiplier: float
     horizon_slope: float
-    tail_weight: float
-    tail_sigma_mult: float
+    df: float  # degrees of freedom
     regime_beta: float
 
 
@@ -97,7 +95,6 @@ class SampleBlock:
     sigma_ref: np.ndarray
     vol_ratio: np.ndarray
     skew_ref: np.ndarray
-    downside_ref: np.ndarray
     y: np.ndarray
 
 
@@ -105,43 +102,35 @@ def _horizon_key(horizon: int) -> str:
     return "1h" if horizon <= HORIZON_1H else "24h"
 
 
-def _gaussian_aux(delta: np.ndarray, sigma: np.ndarray) -> np.ndarray:
-    sigma_safe = np.maximum(sigma, 1e-12)
-    z = delta / sigma_safe
-    phi = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
-    Phi = 0.5 * (1.0 + special.erf(z / np.sqrt(2.0)))
-    return 2.0 * sigma_safe * phi + delta * (2.0 * Phi - 1.0)
-
-
-def _mixture_crps(mu1: np.ndarray, s1: np.ndarray, mu2: np.ndarray, s2: np.ndarray, w2: float, y: np.ndarray) -> np.ndarray:
+def _student_t_crps(mu: np.ndarray, sigma: np.ndarray, df: float, y: np.ndarray) -> np.ndarray:
     """
-    Exact CRPS for 2-component Gaussian mixture.
-    w2: tail component weight
+    CRPS for Student-t distribution using numerical integration approximation.
+    For large df (>30), approaches Gaussian CRPS.
     """
-    w2_clipped = float(np.clip(w2, 1e-4, 0.45))
-    w1 = 1.0 - w2_clipped
+    df = float(np.clip(df, 2.1, 50.0))
+    sigma = np.maximum(sigma, 1e-12)
 
-    a1 = _gaussian_aux(y - mu1, s1)
-    a2 = _gaussian_aux(y - mu2, s2)
+    # Standardize
+    z = (y - mu) / sigma
 
-    term_expectation = w1 * a1 + w2_clipped * a2
+    # For Student-t CRPS, we use the formula:
+    # CRPS = sigma * [z * (2*F(z) - 1) + 2*f(z) * ((df+z^2)/(df-1)) - 2*sqrt(df)/(df-1) * beta(0.5, df/2)]
+    # where F is CDF, f is PDF, beta is beta function
 
-    a11 = _gaussian_aux(mu1 - mu1, np.sqrt(2.0) * s1)
-    a22 = _gaussian_aux(mu2 - mu2, np.sqrt(2.0) * s2)
-    a12 = _gaussian_aux(mu1 - mu2, np.sqrt(s1 * s1 + s2 * s2))
+    # CDF and PDF
+    F_z = stats.t.cdf(z, df)
+    f_z = stats.t.pdf(z, df)
 
-    term_pair = 0.5 * (w1 * w1 * a11 + 2.0 * w1 * w2_clipped * a12 + w2_clipped * w2_clipped * a22)
-    return term_expectation - term_pair
+    # Beta function term
+    beta_term = special.beta(0.5, df / 2.0)
 
+    # CRPS formula
+    term1 = z * (2.0 * F_z - 1.0)
+    term2 = 2.0 * f_z * (df + z * z) / (df - 1.0)
+    term3 = 2.0 * np.sqrt(df) / (df - 1.0) * beta_term
 
-def _mixture_cdf(y: np.ndarray, mu1: np.ndarray, s1: np.ndarray, mu2: np.ndarray, s2: np.ndarray, w2: float) -> np.ndarray:
-    w2_clipped = float(np.clip(w2, 1e-4, 0.45))
-    w1 = 1.0 - w2_clipped
-    z1 = (y - mu1) / np.maximum(s1, 1e-12)
-    z2 = (y - mu2) / np.maximum(s2, 1e-12)
-    Phi1 = 0.5 * (1.0 + special.erf(z1 / np.sqrt(2.0)))
-    Phi2 = 0.5 * (1.0 + special.erf(z2 / np.sqrt(2.0)))
-    return np.clip(w1 * Phi1 + w2_clipped * Phi2, 1e-6, 1.0 - 1e-6)
+    crps = sigma * (term1 + term2 - term3)
+    return crps
 
 
 def _rolling_mean_std(values: np.ndarray, window: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -162,9 +151,6 @@ def _rolling_mean_std(values: np.ndarray, window: int) -> Tuple[np.ndarray, np.n
 
 
 def _ewma_volatility(values: np.ndarray, alpha: float = 0.12) -> np.ndarray:
-    """
-    Causal EWMA volatility estimate for a return series.
-    """
     if len(values) == 0:
         return np.array([], dtype=np.float64)
     alpha = float(np.clip(alpha, 0.01, 0.5))
@@ -176,52 +162,14 @@ def _ewma_volatility(values: np.ndarray, alpha: float = 0.12) -> np.ndarray:
     return np.sqrt(np.maximum(v, 1e-12))
 
 
-def _garch11_volatility(values: np.ndarray, omega: float = 1e-6, alpha: float = 0.08, beta: float = 0.90) -> np.ndarray:
-    """
-    Lightweight GARCH(1,1) recursion for volatility clustering.
-    """
-    n = len(values)
-    if n == 0:
-        return np.array([], dtype=np.float64)
-
-    alpha = float(np.clip(alpha, 0.01, 0.3))
-    beta = float(np.clip(beta, 0.5, 0.98))
-    if alpha + beta >= 0.995:
-        beta = 0.995 - alpha
-    data_var = float(np.var(values)) if n > 1 else float(values[0] * values[0])
-    omega = float(max(omega * max(data_var, 1e-8), 1e-12))
-
-    var = np.zeros(n, dtype=np.float64)
-    init = float(np.var(values)) if n > 1 else float(values[0] * values[0])
-    var[0] = max(init, 1e-10)
-    for i in range(1, n):
-        var[i] = omega + alpha * (values[i - 1] ** 2) + beta * var[i - 1]
-        if var[i] < 1e-12:
-            var[i] = 1e-12
-    return np.sqrt(var)
-
-
-def _rolling_downside_ratio(values: np.ndarray, window: int) -> np.ndarray:
-    """
-    Rolling ratio of negative returns in [0,1].
-    """
-    if window <= 1 or len(values) < window:
-        return np.array([], dtype=np.float64)
-    neg = (values < 0).astype(np.float64)
-    csum = np.concatenate(([0.0], np.cumsum(neg)))
-    win = csum[window:] - csum[:-window]
-    return np.clip(win / window, 0.0, 1.0)
-
-
 def _baseline_block_crps(block: SampleBlock) -> np.ndarray:
+    """Baseline: Student-t with df=5"""
     mu_b = np.zeros_like(block.y)
     sigma_b = np.maximum(block.sigma_ref, 1e-6)
-    tail_sigma_b = np.maximum(2.5 * sigma_b, 1e-6)
-    w_tail_b = 0.05
-    return _mixture_crps(mu_b, sigma_b, mu_b, tail_sigma_b, w_tail_b, block.y)
+    return _student_t_crps(mu_b, sigma_b, 5.0, block.y)
 
 
-class GaussianStepTracker(TrackerBase):
+class StudentTTracker(TrackerBase):
     def __init__(self):
         super().__init__()
 
@@ -229,25 +177,33 @@ class GaussianStepTracker(TrackerBase):
 
         self.history_days = 16
         self.eval_days = 7
-        self.refresh_interval = timedelta(hours=24)  # Reduced from 6h to prevent prediction timeouts
+        self.refresh_interval = timedelta(hours=24)
         self.max_samples_per_lead = 500
 
         self.params_by_step: Dict[str, Dict[int, HorizonParams]] = {
-            hk: {step: HorizonParams(**DEFAULT_PARAMS[hk]) for step in ROUND_STEPS[hk]}
-            for hk in HORIZON_KEYS
+            hk: {step: HorizonParams(**DEFAULT_PARAMS[hk]) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
         }
+
+        # Asset-specific sigma multipliers
         self.asset_step_sigma: Dict[str, Dict[str, Dict[int, float]]] = {
             asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
             for asset in self.supported_assets
         }
-        self.asset_step_tail_weight: Dict[str, Dict[str, Dict[int, float]]] = {
-            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+
+        # Asset-specific degrees of freedom
+        self.asset_step_df: Dict[str, Dict[str, Dict[int, float]]] = {
+            asset: {
+                hk: {step: ASSET_DF_PRIORS.get(asset, {}).get(hk, DEFAULT_PARAMS[hk]["df"]) for step in ROUND_STEPS[hk]}
+                for hk in HORIZON_KEYS
+            }
             for asset in self.supported_assets
         }
+
+        # Step-level repairs
         self.step_sigma_repair: Dict[str, Dict[int, float]] = {
             hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
         }
-        self.step_tail_repair: Dict[str, Dict[int, float]] = {
+        self.step_df_repair: Dict[str, Dict[int, float]] = {
             hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
         }
 
@@ -260,7 +216,6 @@ class GaussianStepTracker(TrackerBase):
         self._latest_blocks: List[SampleBlock] = []
         self._global_vol_cache_at: Optional[datetime] = None
         self._global_vol_factor_cache: Dict[int, float] = {}
-        self._garch_param_cache: Dict[Tuple[str, int], Tuple[float, float]] = {}
 
     def _fetch_prices(self, asset: str, days: int, resolution: int) -> np.ndarray:
         key = (asset, days, resolution)
@@ -302,26 +257,15 @@ class GaussianStepTracker(TrackerBase):
 
         long_win = max(4, int((3 * 3600) // step))
         short_win = max(2, int((1 * 3600) // step))
-        long_vol_win = max(long_win, int((24 * 3600) // step))
 
-        if n <= max(long_win, short_win, long_vol_win) + k_max + 2:
+        if n <= max(long_win, short_win) + k_max + 2:
             return None
 
         mean_long, std_long = _rolling_mean_std(returns, long_win)
         _, std_short = _rolling_mean_std(returns, short_win)
         ewma_sigma = _ewma_volatility(returns, alpha=0.12)
-        alpha_g, beta_g = self._select_garch_params(asset, step, returns)
-        garch_sigma = _garch11_volatility(returns, omega=1e-7, alpha=alpha_g, beta=beta_g)
-        downside_roll = _rolling_downside_ratio(returns, short_win)
 
-        if (
-            len(mean_long) == 0
-            or len(std_long) == 0
-            or len(std_short) == 0
-            or len(ewma_sigma) == 0
-            or len(garch_sigma) == 0
-            or len(downside_roll) == 0
-        ):
+        if len(mean_long) == 0 or len(std_long) == 0 or len(std_short) == 0 or len(ewma_sigma) == 0:
             return None
 
         start_anchor = max(long_win - 1, short_win - 1)
@@ -337,7 +281,6 @@ class GaussianStepTracker(TrackerBase):
         sigma_all: List[np.ndarray] = []
         vol_ratio_all: List[np.ndarray] = []
         skew_all: List[np.ndarray] = []
-        downside_all: List[np.ndarray] = []
         y_all: List[np.ndarray] = []
 
         for lead in range(1, k_max + 1):
@@ -347,7 +290,6 @@ class GaussianStepTracker(TrackerBase):
             if len(i_idx) == 0:
                 continue
 
-            # Sample cap per lead to keep calibration fast.
             if len(i_idx) > self.max_samples_per_lead:
                 take = np.linspace(0, len(i_idx) - 1, self.max_samples_per_lead, dtype=np.int64)
                 i_idx = i_idx[take]
@@ -358,12 +300,10 @@ class GaussianStepTracker(TrackerBase):
             mu_ref = mean_long[j_long]
             sigma_roll = np.maximum(std_long[j_long], 1e-6)
             sigma_ewma = np.maximum(ewma_sigma[i_idx], 1e-6)
-            sigma_garch = np.maximum(garch_sigma[i_idx], 1e-6)
-            sigma_ref = np.maximum(0.40 * sigma_roll + 0.30 * sigma_ewma + 0.30 * sigma_garch, 1e-6)
+            sigma_ref = np.maximum(0.50 * sigma_roll + 0.50 * sigma_ewma, 1e-6)
             short_std = np.maximum(std_short[j_short], 1e-6)
             vol_ratio = np.clip((short_std / sigma_roll) * (sigma_ewma / sigma_roll), 0.4, 2.5)
             skew_ref = np.clip(mu_ref / sigma_ref, -2.5, 2.5)
-            downside_ref = downside_roll[j_short]
 
             y = returns[i_idx + lead]
 
@@ -372,7 +312,6 @@ class GaussianStepTracker(TrackerBase):
             sigma_all.append(sigma_ref)
             vol_ratio_all.append(vol_ratio)
             skew_all.append(skew_ref)
-            downside_all.append(downside_ref)
             y_all.append(y)
 
         if not y_all:
@@ -387,42 +326,8 @@ class GaussianStepTracker(TrackerBase):
             sigma_ref=np.concatenate(sigma_all),
             vol_ratio=np.concatenate(vol_ratio_all),
             skew_ref=np.concatenate(skew_all),
-            downside_ref=np.concatenate(downside_all),
             y=np.concatenate(y_all),
         )
-
-    def _select_garch_params(self, asset: str, step: int, returns: np.ndarray) -> Tuple[float, float]:
-        key = (asset, step)
-        if key in self._garch_param_cache:
-            return self._garch_param_cache[key]
-
-        prior = ASSET_GARCH_PRIORS.get(asset, {"alpha": 0.08, "beta": 0.90})
-        a0 = float(prior["alpha"])
-        b0 = float(prior["beta"])
-        a_grid = sorted({max(0.02, min(0.25, a0 + da)) for da in (-0.03, 0.0, 0.03)})
-        b_grid = sorted({max(0.70, min(0.97, b0 + db)) for db in (-0.04, 0.0, 0.04)})
-
-        r = returns[-min(len(returns), 600) :]
-        if len(r) < 20:
-            self._garch_param_cache[key] = (a0, b0)
-            return a0, b0
-
-        best = (a0, b0)
-        best_score = float("inf")
-        target = r[1:] ** 2
-        for a in a_grid:
-            for b in b_grid:
-                if a + b >= 0.995:
-                    continue
-                gsig = _garch11_volatility(r, omega=1e-7, alpha=a, beta=b)
-                pred = gsig[:-1] ** 2
-                err = float(np.mean((pred - target) ** 2))
-                if err < best_score:
-                    best_score = err
-                    best = (float(a), float(b))
-
-        self._garch_param_cache[key] = best
-        return best
 
     def _collect_blocks(self) -> List[SampleBlock]:
         self._price_cache.clear()
@@ -433,7 +338,6 @@ class GaussianStepTracker(TrackerBase):
             if asset not in all_allowed_assets:
                 continue
 
-            # Build asset fallback sigma from high-resolution data if available.
             px60 = self._fetch_prices(asset, days=7, resolution=60)
             if len(px60) > 10:
                 self.default_sigma_by_asset[asset] = max(float(np.std(np.diff(px60))), 1e-3)
@@ -454,8 +358,8 @@ class GaussianStepTracker(TrackerBase):
         params: HorizonParams,
         block: SampleBlock,
         sigma_asset_mult: float,
-        tail_weight_mult: float = 1.0,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        df_mult: float = 1.0,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
         mu = params.mean_shrinkage * block.mu_ref
 
         regime_factor = np.power(block.vol_ratio, params.regime_beta)
@@ -468,15 +372,9 @@ class GaussianStepTracker(TrackerBase):
         )
         sigma = np.maximum(sigma, 1e-6)
 
-        downside_boost = np.clip(1.0 + 0.9 * np.maximum(block.downside_ref - 0.5, 0.0), 0.8, 1.6)
-        tail_cap = 0.45 if block.horizon_key == "1h" else 0.40
-        tail_weight = float(
-            np.clip(params.tail_weight * tail_weight_mult * float(np.mean(downside_boost)), 0.01, tail_cap)
-        )
-        tail_sigma = np.maximum(sigma * params.tail_sigma_mult, 1e-6)
-        tail_mu = mu + np.clip(block.skew_ref, -2.0, 2.0) * 0.18 * sigma
+        df = float(np.clip(params.df * df_mult, 2.1, 50.0))
 
-        return mu, sigma, tail_mu, tail_sigma, tail_weight
+        return mu, sigma, df
 
     def _fit_step_params(self, blocks: List[SampleBlock], horizon_key: str, step: int) -> HorizonParams:
         step_blocks = [b for b in blocks if b.horizon_key == horizon_key and b.step == step]
@@ -484,15 +382,14 @@ class GaussianStepTracker(TrackerBase):
             return HorizonParams(**DEFAULT_PARAMS[horizon_key])
 
         if horizon_key == "1h":
-            mean_grid = [0.05, 0.10, 0.20, 0.35]
-            sigma_grid = [0.95, 1.05, 1.20, 1.40, 1.60]
-            tail_weight_grid = [0.08, 0.12, 0.18]
-            tail_sigma_grid = [2.6, 3.4, 4.5]
+            mean_grid = [0.05, 0.10, 0.20]
+            sigma_grid = [0.95, 1.05, 1.15, 1.30]
+            df_grid = [3.0, 4.0, 5.0, 7.0]
         else:
-            mean_grid = [0.10, 0.20, 0.35, 0.50]
-            sigma_grid = [0.65, 0.80, 0.90, 1.00, 1.10]
-            tail_weight_grid = [0.02, 0.05, 0.08]
-            tail_sigma_grid = [1.6, 2.2, 3.0]
+            mean_grid = [0.10, 0.20, 0.35]
+            sigma_grid = [0.80, 0.95, 1.10]
+            df_grid = [4.0, 6.0, 8.0, 12.0]
+
         slope_grid = [0.0, 0.01, 0.02]
         regime_grid = [0.0, 0.4, 0.8]
 
@@ -501,66 +398,37 @@ class GaussianStepTracker(TrackerBase):
         best_score = float("inf")
         baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in step_blocks}
 
-        # Stage 1: core Gaussian dynamics.
+        # Grid search
         for mean_shrinkage in mean_grid:
             for sigma_multiplier in sigma_grid:
-                for horizon_slope in slope_grid:
-                    for regime_beta in regime_grid:
-                        candidate = HorizonParams(
-                            mean_shrinkage=mean_shrinkage,
-                            sigma_multiplier=sigma_multiplier,
-                            horizon_slope=horizon_slope,
-                            tail_weight=default.tail_weight,
-                            tail_sigma_mult=default.tail_sigma_mult,
-                            regime_beta=regime_beta,
-                        )
-
-                        ratio_acc = []
-                        for block in step_blocks:
-                            mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(
-                                params=candidate,
-                                block=block,
-                                sigma_asset_mult=1.0,
+                for df in df_grid:
+                    for horizon_slope in slope_grid:
+                        for regime_beta in regime_grid:
+                            candidate = HorizonParams(
+                                mean_shrinkage=mean_shrinkage,
+                                sigma_multiplier=sigma_multiplier,
+                                horizon_slope=horizon_slope,
+                                df=df,
+                                regime_beta=regime_beta,
                             )
-                            crps_model_mean = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, block.y)))
-                            ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
 
-                        score = float(np.mean(ratio_acc))
-                        if score < best_score:
-                            best_score = score
-                            best = candidate
+                            ratio_acc = []
+                            for block in step_blocks:
+                                mu, sigma, df_use = self._predict_arrays(
+                                    params=candidate,
+                                    block=block,
+                                    sigma_asset_mult=1.0,
+                                    df_mult=1.0,
+                                )
+                                crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
+                                ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
 
-        # Stage 2: tail calibration for mixture CRPS.
-        best_tail = best
-        best_tail_score = float("inf")
+                            score = float(np.mean(ratio_acc))
+                            if score < best_score:
+                                best_score = score
+                                best = candidate
 
-        for tail_weight in tail_weight_grid:
-            for tail_sigma_mult in tail_sigma_grid:
-                candidate = HorizonParams(
-                    mean_shrinkage=best.mean_shrinkage,
-                    sigma_multiplier=best.sigma_multiplier,
-                    horizon_slope=best.horizon_slope,
-                    tail_weight=tail_weight,
-                    tail_sigma_mult=tail_sigma_mult,
-                    regime_beta=best.regime_beta,
-                )
-
-                ratio_acc = []
-                for block in step_blocks:
-                    mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(
-                        params=candidate,
-                        block=block,
-                        sigma_asset_mult=1.0,
-                    )
-                    crps_model_mean = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, block.y)))
-                    ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
-
-                score = float(np.mean(ratio_acc))
-                if score < best_tail_score:
-                    best_tail_score = score
-                    best_tail = candidate
-
-        return best_tail
+        return best
 
     def _fit_asset_step_calibration(
         self,
@@ -571,71 +439,49 @@ class GaussianStepTracker(TrackerBase):
             asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
             for asset in self.supported_assets
         }
-        tail_result: Dict[str, Dict[str, Dict[int, float]]] = {
+        df_result: Dict[str, Dict[str, Dict[int, float]]] = {
             asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
             for asset in self.supported_assets
         }
+
         for asset in self.supported_assets:
             for hk in HORIZON_KEYS:
-                if hk == "24h":
-                    mult_grid = [0.50, 0.65, 0.80, 0.95, 1.10, 1.30]
-                else:
-                    mult_grid = [0.70, 0.85, 1.00, 1.20, 1.40, 1.70]
-                tail_mult_grid = [0.70, 0.85, 1.00, 1.20, 1.40]
+                sigma_grid = [0.70, 0.85, 1.00, 1.15, 1.35]
+                df_mult_grid = [0.70, 0.85, 1.00, 1.20, 1.50]
+
                 for step in ROUND_STEPS[hk]:
                     subset = [b for b in blocks if b.asset == asset and b.horizon_key == hk and b.step == step]
                     if not subset:
                         continue
                     baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in subset}
 
-                    best_mult = 1.0
-                    best_tail_mult = 1.0
+                    best_sigma = 1.0
+                    best_df = 1.0
                     best_score = float("inf")
-                    for mult in mult_grid:
-                        for t_mult in tail_mult_grid:
+
+                    for sigma_mult in sigma_grid:
+                        for df_mult in df_mult_grid:
                             ratio_acc = []
                             for block in subset:
-                                mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(
+                                mu, sigma, df_use = self._predict_arrays(
                                     params=params_by_step[hk][step],
                                     block=block,
-                                    sigma_asset_mult=mult,
-                                    tail_weight_mult=t_mult,
+                                    sigma_asset_mult=sigma_mult,
+                                    df_mult=df_mult,
                                 )
-                                crps_model_mean = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, block.y)))
+                                crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
                                 ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
 
                             score = float(np.mean(ratio_acc))
                             if score < best_score:
                                 best_score = score
-                                best_mult = float(mult)
-                                best_tail_mult = float(t_mult)
+                                best_sigma = float(sigma_mult)
+                                best_df = float(df_mult)
 
-                    # If bucket is still weak, run a finer local second pass.
-                    if best_score >= 0.999:
-                        fine_mult = sorted({max(0.3, best_mult * f) for f in [0.8, 0.9, 1.0, 1.1, 1.25]})
-                        fine_tail = sorted({max(0.4, best_tail_mult * f) for f in [0.8, 0.9, 1.0, 1.1, 1.25]})
-                        for mult in fine_mult:
-                            for t_mult in fine_tail:
-                                ratio_acc = []
-                                for block in subset:
-                                    mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(
-                                        params=params_by_step[hk][step],
-                                        block=block,
-                                        sigma_asset_mult=float(mult),
-                                        tail_weight_mult=float(t_mult),
-                                    )
-                                    crps_model_mean = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, block.y)))
-                                    ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
-                                score = float(np.mean(ratio_acc))
-                                if score < best_score:
-                                    best_score = score
-                                    best_mult = float(mult)
-                                    best_tail_mult = float(t_mult)
+                    sigma_result[asset][hk][step] = best_sigma
+                    df_result[asset][hk][step] = best_df
 
-                    sigma_result[asset][hk][step] = best_mult
-                    tail_result[asset][hk][step] = best_tail_mult
-
-        return sigma_result, tail_result
+        return sigma_result, df_result
 
     def _fit_all_calibration(
         self,
@@ -665,170 +511,54 @@ class GaussianStepTracker(TrackerBase):
             )
 
         params_by_step = {
-            hk: {step: self._fit_step_params(blocks, hk, step) for step in ROUND_STEPS[hk]}
-            for hk in HORIZON_KEYS
+            hk: {step: self._fit_step_params(blocks, hk, step) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
         }
-        sigma_by_asset_step, tail_by_asset_step = self._fit_asset_step_calibration(blocks, params_by_step)
-        step_sigma_repair, step_tail_repair = self._fit_step_repairs(
-            blocks,
-            params_by_step,
-            sigma_by_asset_step,
-            tail_by_asset_step,
-        )
-        sigma_by_asset_step = self._apply_pit_sigma_adjustment(
-            blocks,
-            params_by_step,
-            sigma_by_asset_step,
-            tail_by_asset_step,
-            step_sigma_repair,
-            step_tail_repair,
-        )
+        sigma_by_asset_step, df_by_asset_step = self._fit_asset_step_calibration(blocks, params_by_step)
 
-        # Final global ratio score (model CRPS / baseline CRPS), lower is better.
+        # Calculate score
         weighted_scores = []
         weight_sum = 0.0
         baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in blocks}
         for block in blocks:
             p = params_by_step[block.horizon_key][block.step]
-            mult = sigma_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
-            mult *= step_sigma_repair.get(block.horizon_key, {}).get(block.step, 1.0)
-            tail_mult = tail_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
-            tail_mult *= step_tail_repair.get(block.horizon_key, {}).get(block.step, 1.0)
-            mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(p, block, mult, tail_weight_mult=tail_mult)
-            crps_model_mean = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, block.y)))
+            sigma_mult = sigma_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
+            df_mult = df_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
+            mu, sigma, df_use = self._predict_arrays(p, block, sigma_mult, df_mult)
+            crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
             ratio = crps_model_mean / baseline_by_block[id(block)]
             w = HORIZON_ROUND_WEIGHT.get(block.horizon_key, 1.0)
             weighted_scores.append(w * ratio)
             weight_sum += w
 
         score = (float(np.sum(weighted_scores)) / weight_sum) if weighted_scores and weight_sum > 0 else None
-        return params_by_step, sigma_by_asset_step, tail_by_asset_step, step_sigma_repair, step_tail_repair, score
 
-    def _apply_pit_sigma_adjustment(
-        self,
-        blocks: List[SampleBlock],
-        params_by_step: Dict[str, Dict[int, HorizonParams]],
-        sigma_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
-        tail_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
-        step_sigma_repair: Dict[str, Dict[int, float]],
-        step_tail_repair: Dict[str, Dict[int, float]],
-    ) -> Dict[str, Dict[str, Dict[int, float]]]:
-        target_var = 1.0 / 12.0
-        adjusted = {
-            a: {hk: {s: float(v) for s, v in sigma_by_asset_step[a][hk].items()} for hk in HORIZON_KEYS}
-            for a in sigma_by_asset_step
-        }
+        # Dummy step repairs (not implemented for simplicity)
+        step_sigma_repair = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+        step_df_repair = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
 
-        for asset in self.supported_assets:
-            for hk in HORIZON_KEYS:
-                for step in ROUND_STEPS[hk]:
-                    subset = [b for b in blocks if b.asset == asset and b.horizon_key == hk and b.step == step]
-                    if not subset:
-                        continue
-
-                    pit_vals = []
-                    for b in subset:
-                        p = params_by_step[hk][step]
-                        sm = adjusted[asset][hk][step] * step_sigma_repair.get(hk, {}).get(step, 1.0)
-                        tm = tail_by_asset_step.get(asset, {}).get(hk, {}).get(step, 1.0) * step_tail_repair.get(hk, {}).get(step, 1.0)
-                        mu1, s1, mu2, s2, wt = self._predict_arrays(p, b, sm, tail_weight_mult=tm)
-                        pit = _mixture_cdf(b.y, mu1, s1, mu2, s2, wt)
-                        pit_vals.append(pit)
-
-                    if not pit_vals:
-                        continue
-                    pits = np.concatenate(pit_vals)
-                    v = float(np.var(pits))
-                    if not np.isfinite(v) or v <= 0:
-                        continue
-
-                    # var > 1/12 => over-confident (too narrow) -> increase sigma
-                    # var < 1/12 => under-confident (too wide) -> decrease sigma
-                    scale = float(np.clip(np.sqrt(v / target_var), 0.80, 1.25))
-                    adjusted[asset][hk][step] = float(np.clip(adjusted[asset][hk][step] * scale, 0.30, 2.20))
-
-        return adjusted
-
-    def _fit_step_repairs(
-        self,
-        blocks: List[SampleBlock],
-        params_by_step: Dict[str, Dict[int, HorizonParams]],
-        sigma_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
-        tail_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
-    ) -> Tuple[Dict[str, Dict[int, float]], Dict[str, Dict[int, float]]]:
-        sigma_rep: Dict[str, Dict[int, float]] = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-        tail_rep: Dict[str, Dict[int, float]] = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-
-        for hk in HORIZON_KEYS:
-            if hk == "1h":
-                sigma_grid = [0.85, 0.90, 0.95, 1.00, 1.05, 1.15, 1.25]
-                tail_grid = [0.85, 1.00, 1.10, 1.20]
-            else:
-                sigma_grid = [0.85, 0.95, 1.00, 1.05, 1.15]
-                tail_grid = [0.85, 1.00, 1.15]
-            for step in ROUND_STEPS[hk]:
-                subset = [b for b in blocks if b.horizon_key == hk and b.step == step]
-                if not subset:
-                    continue
-                baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in subset}
-                best_score = float("inf")
-                best_sigma = 1.0
-                best_tail = 1.0
-
-                for srep in sigma_grid:
-                    for trep in tail_grid:
-                        ratios = []
-                        by_asset: Dict[str, List[float]] = {}
-                        for b in subset:
-                            p = params_by_step[hk][step]
-                            sm = sigma_by_asset_step.get(b.asset, {}).get(hk, {}).get(step, 1.0) * srep
-                            tm = tail_by_asset_step.get(b.asset, {}).get(hk, {}).get(step, 1.0) * trep
-                            mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(p, b, sm, tail_weight_mult=tm)
-                            r = float(np.mean(_mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, b.y))) / baseline_by_block[id(b)]
-                            ratios.append(r)
-                            by_asset.setdefault(b.asset, []).append(r)
-
-                        # mean ratio + penalty for asset buckets still above baseline
-                        penalty = 0.0
-                        for vals in by_asset.values():
-                            av = float(np.mean(vals))
-                            penalty += max(0.0, av - 1.0) ** 2
-                        neg_crpss_penalty = float(np.mean([max(0.0, r - 1.0) for r in ratios])) if ratios else 0.0
-                        score = float(np.mean(ratios)) + 0.35 * penalty / max(len(by_asset), 1) + 0.20 * neg_crpss_penalty
-                        if score < best_score:
-                            best_score = score
-                            best_sigma = float(srep)
-                            best_tail = float(trep)
-
-                sigma_rep[hk][step] = best_sigma
-                tail_rep[hk][step] = best_tail
-
-        return sigma_rep, tail_rep
+        return params_by_step, sigma_by_asset_step, df_by_asset_step, step_sigma_repair, step_df_repair, score
 
     def _maybe_refresh_calibration(self) -> None:
         now = datetime.now(timezone.utc)
         if self.last_calibration_at and (now - self.last_calibration_at) < self.refresh_interval:
             return
 
-        params, sigma_by_asset_step, tail_by_asset_step, step_sigma_repair, step_tail_repair, score = self._fit_all_calibration()
+        params, sigma_by_asset_step, df_by_asset_step, step_sigma_repair, step_df_repair, score = (
+            self._fit_all_calibration()
+        )
         self.params_by_step = params
         self.asset_step_sigma = sigma_by_asset_step
-        self.asset_step_tail_weight = tail_by_asset_step
+        self.asset_step_df = df_by_asset_step
         self.step_sigma_repair = step_sigma_repair
-        self.step_tail_repair = step_tail_repair
+        self.step_df_repair = step_df_repair
         self.last_calibration_score = score
         self.last_calibration_at = now
 
     def _estimate_live_stats(self, asset: str, step: int) -> Tuple[float, float, float]:
-        """
-        Returns (mu_ref, sigma_ref, vol_ratio) for requested step.
-        If step-level data is unavailable, uses 5m fallback with Brownian scaling.
-        """
         prices = self._fetch_prices(asset, days=3, resolution=step)
         native_step = step
 
         if len(prices) < 20:
-            # Fallback to 5m series and scale to requested step.
             prices = self._fetch_prices(asset, days=3, resolution=300)
             native_step = 300
 
@@ -842,14 +572,14 @@ class GaussianStepTracker(TrackerBase):
         long_win = max(16, int((3 * 3600) // native_step))
         short_win = max(4, int((1 * 3600) // native_step))
 
-        long_slice = returns[-min(len(returns), long_win):]
-        short_slice = returns[-min(len(returns), short_win):]
+        long_slice = returns[-min(len(returns), long_win) :]
+        short_slice = returns[-min(len(returns), short_win) :]
         ewma_sigma = _ewma_volatility(returns, alpha=0.12)
         sigma_ewma = float(max(ewma_sigma[-1], 1e-6)) if len(ewma_sigma) else 1e-6
 
         mu = float(np.mean(long_slice))
         sigma_long = max(float(np.std(long_slice)), 1e-6)
-        sigma = max(0.55 * sigma_long + 0.45 * sigma_ewma, 1e-6)
+        sigma = max(0.50 * sigma_long + 0.50 * sigma_ewma, 1e-6)
         vol_short = max(float(np.std(short_slice)), 1e-6)
         vol_ratio = float(np.clip((vol_short / sigma_long) * (sigma_ewma / sigma_long), 0.4, 2.5))
 
@@ -886,26 +616,12 @@ class GaussianStepTracker(TrackerBase):
         self._global_vol_cache_at = now
         return factor
 
-    def _intraday_seasonality_multiplier(self, horizon_key: str, now_utc: Optional[datetime] = None) -> float:
-        if horizon_key != "1h":
-            return 1.0
-        t = now_utc or datetime.now(timezone.utc)
-        h = t.hour
-        # US cash open overlap and post-open turbulence.
-        if 13 <= h < 17:
-            return 1.10
-        if 7 <= h < 10:
-            return 1.05
-        return 1.00
-
     def _fallback_distributions(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
         count = max(1, horizon // max(step, 1))
         sigma = max(self.default_sigma_by_asset.get(asset, 1.0), 1e-3)
         hk = _horizon_key(horizon)
         p = self.params_by_step.get(hk, {}).get(step, HorizonParams(**DEFAULT_PARAMS[hk]))
-        tail_mult = self.asset_step_tail_weight.get(asset, {}).get(hk, {}).get(step, 1.0)
-        tail_mult *= self.step_tail_repair.get(hk, {}).get(step, 1.0)
-        w_tail = float(np.clip(p.tail_weight * tail_mult, 0.01, 0.35))
+        df = float(np.clip(p.df, 2.1, 50.0))
 
         out: List[Dict[str, Any]] = []
         for k in range(1, count + 1):
@@ -913,25 +629,12 @@ class GaussianStepTracker(TrackerBase):
             out.append(
                 {
                     "step": k * step,
-                    "type": "mixture",
-                    "components": [
-                        {
-                            "density": {
-                                "type": "builtin",
-                                "name": "norm",
-                                "params": {"loc": 0.0, "scale": float(max(sigma_k, 1e-6))},
-                            },
-                            "weight": float(1.0 - w_tail),
-                        },
-                        {
-                            "density": {
-                                "type": "builtin",
-                                "name": "norm",
-                                "params": {"loc": 0.0, "scale": float(max(sigma_k * p.tail_sigma_mult, 1e-6))},
-                            },
-                            "weight": float(w_tail),
-                        },
-                    ],
+                    "type": "t",
+                    "params": {
+                        "loc": 0.0,
+                        "scale": float(max(sigma_k, 1e-6)),
+                        "df": df,
+                    },
                 }
             )
         return out
@@ -946,41 +649,21 @@ class GaussianStepTracker(TrackerBase):
             hk = _horizon_key(horizon)
             if asset not in SUPPORTED_ASSETS_BY_HORIZON[hk]:
                 return []
+
             params = self.params_by_step.get(hk, {}).get(step, HorizonParams(**DEFAULT_PARAMS[hk]))
             asset_sigma = self.asset_step_sigma.get(asset, {}).get(hk, {}).get(step, 1.0)
-            asset_sigma *= self.step_sigma_repair.get(hk, {}).get(step, 1.0)
-            if hk == "24h":
-                asset_sigma = float(np.clip(asset_sigma, 0.60, 1.20))
-            else:
-                asset_sigma = float(np.clip(asset_sigma, 0.75, 1.35))
-            tail_mult = self.asset_step_tail_weight.get(asset, {}).get(hk, {}).get(step, 1.0)
-            tail_mult *= self.step_tail_repair.get(hk, {}).get(step, 1.0)
+            asset_df_mult = self.asset_step_df.get(asset, {}).get(hk, {}).get(step, 1.0)
 
             mu_ref, sigma_ref, vol_ratio = self._estimate_live_stats(asset, step)
 
             if not np.isfinite(mu_ref) or not np.isfinite(sigma_ref) or sigma_ref <= 0:
                 return self._fallback_distributions(asset, horizon, step)
 
-            tail_cap_live = 0.45 if hk == "1h" else 0.35
-            w_tail = float(np.clip(params.tail_weight * tail_mult, 0.01, tail_cap_live))
             global_vol = self._global_vol_factor(step)
             if hk == "1h":
                 global_vol = 1.0 + 0.5 * (global_vol - 1.0)
             elif hk == "24h":
                 global_vol = 1.0 + 0.20 * (global_vol - 1.0)
-            season_mult = self._intraday_seasonality_multiplier(hk)
-            live_skew = float(np.clip(mu_ref / max(sigma_ref, 1e-9), -2.0, 2.0))
-            downside_proxy = float(np.clip(0.5 + 0.25 * (vol_ratio - 1.0), 0.0, 1.0))
-            w_tail = float(np.clip(w_tail * (1.0 + 0.8 * max(0.0, downside_proxy - 0.5)), 0.01, 0.40))
-            if hk == "24h" and step in (3600, 21600, 86400):
-                asset_sigma *= 0.90
-                w_tail *= 0.80
-            if hk == "24h" and asset == "BTC":
-                asset_sigma = min(asset_sigma, 1.00)
-                w_tail = min(w_tail, 0.10)
-            if hk == "24h" and asset == "XAUT":
-                asset_sigma = min(asset_sigma, 0.98)
-                w_tail = min(w_tail, 0.09)
 
             num_segments = horizon // step
             outputs: List[Dict[str, Any]] = []
@@ -995,35 +678,20 @@ class GaussianStepTracker(TrackerBase):
                     * (1.0 + params.horizon_slope * (k - 1))
                     * regime_factor
                     * global_vol
-                    * season_mult
                 )
                 sigma_k = float(max(sigma_k, 1e-6))
-                sigma_tail = float(max(sigma_k * params.tail_sigma_mult, 1e-6))
-                skew_coeff = 0.25 if live_skew < 0 else 0.18
-                tail_mu_k = float(mu_k + live_skew * skew_coeff * sigma_k)
+
+                df_k = float(np.clip(params.df * asset_df_mult, 2.1, 50.0))
 
                 outputs.append(
                     {
                         "step": k * step,
-                        "type": "mixture",
-                        "components": [
-                            {
-                                "density": {
-                                    "type": "builtin",
-                                    "name": "norm",
-                                    "params": {"loc": float(mu_k), "scale": sigma_k},
-                                },
-                                "weight": float(1.0 - w_tail),
-                            },
-                            {
-                                "density": {
-                                    "type": "builtin",
-                                    "name": "norm",
-                                    "params": {"loc": tail_mu_k, "scale": sigma_tail},
-                                },
-                                "weight": float(w_tail),
-                            },
-                        ],
+                        "type": "t",
+                        "params": {
+                            "loc": float(mu_k),
+                            "scale": sigma_k,
+                            "df": df_k,
+                        },
                     }
                 )
 
@@ -1033,9 +701,8 @@ class GaussianStepTracker(TrackerBase):
             return outputs
 
         except Exception:
-            # Hard safety net: never return invalid / missing predictions.
             return self._fallback_distributions(asset, horizon, step)
 
 
 # Competition entry point
-Tracker = GaussianStepTracker
+Tracker = StudentTTracker
