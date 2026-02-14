@@ -1,19 +1,18 @@
-IMFs (6) + Volatility (1)
+GaussianStepTracker (No LSTM)
+
+Price History (per asset, 5m resolution)
          │
          ▼
-    LSTM (all outputs)
+Rolling Mean/Std Estimation (3-day lookback)
          │
          ▼
- Temporal Self-Attention ◄─── "hangi timestep önemli?"
+Global Calibration Search
+(mean_shrinkage, sigma_multiplier, horizon_slope)
          │
-         ├─────────────────────┐
-         ▼                     ▼
-    Mean Pooling          Residual Proj
-         │                     │
-         └─────── + ───────────┘
-                 │
-                 ▼
-            LayerNorm
-                 │
-                 ▼
-         Output Heads (μ, σ, ν)
+         ▼
+Objective: Minimize 7-day Rolling Average CRPS
+across all assets and horizon settings
+         │
+         ▼
+Output: Gaussian Mixture (single component)
+for each requested forecast step
