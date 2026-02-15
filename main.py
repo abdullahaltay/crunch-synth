@@ -1,26 +1,463 @@
 """
-CrunchDAO Synth Competition - CRPS-Optimized Student-t Tracker.
+CrunchDAO Synth Competition - Hybrid CRPS-Optimized Tracker.
 
-Student-t distribution version for better tail modeling:
-- Heavy-tailed distributions for crypto volatility
-- Asset x horizon degrees-of-freedom calibration
-- Single distribution (simpler than mixture)
-- Robust CRPS optimization
+GARCH-LSTM for BTC, SOL, ETH - Student-t for other assets.
 """
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
+import torch
+import torch.nn as nn
 from crunch_synth import TrackerBase
 from scipy import special, stats
 
 try:
     from crunch_synth import pricedb
-except Exception:  # pragma: no cover
+except Exception:
     pricedb = None
 
+
+# ============================================================================
+# PyTorch / GARCH-LSTM Configuration
+# ============================================================================
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEFAULT_NUM_HORIZONS = 48
+MODEL_RESOLUTION = 5 * 60  # 5 minutes
+
+DEFAULT_MODEL_DIR = Path(__file__).parent / "resources"
+
+# ============================================================================
+# GPU-Accelerated CEEMDAN Feature Extractor
+# ============================================================================
+
+
+class CEEMDANFeatureExtractor:
+    """
+    GPU-Accelerated CEEMDAN (Complete Ensemble Empirical Mode Decomposition with Adaptive Noise).
+
+    Decomposes time series into Intrinsic Mode Functions (IMFs) using PyTorch for GPU acceleration.
+    This is a simplified, fast approximation suitable for real-time inference.
+    """
+
+    def __init__(self, max_imfs: int = 6, n_ensembles: int = 50, noise_std: float = 0.2, device: str = "cpu"):
+        self.max_imfs = max_imfs
+        self.n_ensembles = n_ensembles
+        self.noise_std = noise_std
+        self.device = torch.device(device)
+
+    def _find_extrema(self, signal: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Find local maxima and minima indices."""
+        diff_signal = signal[1:] - signal[:-1]
+        sign_changes = torch.sign(diff_signal[1:]) - torch.sign(diff_signal[:-1])
+
+        # Maxima: sign changes from + to -
+        maxima = torch.where(sign_changes < 0)[0] + 1
+        # Minima: sign changes from - to +
+        minima = torch.where(sign_changes > 0)[0] + 1
+
+        return maxima, minima
+
+    def _sift(self, signal: torch.Tensor, max_iter: int = 100) -> torch.Tensor:
+        """Single sifting iteration to extract one IMF."""
+        h = signal.clone()
+
+        for _ in range(max_iter):
+            maxima_idx, minima_idx = self._find_extrema(h)
+
+            if len(maxima_idx) < 2 or len(minima_idx) < 2:
+                break
+
+            # Simple cubic interpolation approximation using linear interpolation
+            # (Full cubic spline is complex on GPU, linear is fast and good enough)
+            t = torch.arange(len(h), dtype=torch.float32, device=self.device)
+
+            # Upper envelope
+            upper_env = torch.zeros_like(h)
+            if len(maxima_idx) > 0:
+                upper_env = torch.nn.functional.interpolate(
+                    h[maxima_idx].unsqueeze(0).unsqueeze(0), size=len(h), mode="linear", align_corners=True
+                ).squeeze()
+
+            # Lower envelope
+            lower_env = torch.zeros_like(h)
+            if len(minima_idx) > 0:
+                lower_env = torch.nn.functional.interpolate(
+                    h[minima_idx].unsqueeze(0).unsqueeze(0), size=len(h), mode="linear", align_corners=True
+                ).squeeze()
+
+            # Mean envelope
+            mean_env = (upper_env + lower_env) / 2
+
+            # Extract IMF candidate
+            h_new = h - mean_env
+
+            # Stop criterion: if std deviation is small enough
+            sd = torch.sum((h - h_new) ** 2) / (torch.sum(h**2) + 1e-10)
+            if sd < 0.3:
+                break
+
+            h = h_new
+
+        return h
+
+    def decompose(self, signal: np.ndarray) -> np.ndarray:
+        """
+        Decompose signal into IMFs using CEEMDAN.
+
+        Args:
+            signal: 1D numpy array
+
+        Returns:
+            imfs: (N, max_imfs) array where each column is an IMF
+        """
+        signal_tensor = torch.tensor(signal, dtype=torch.float32, device=self.device)
+        n = len(signal)
+
+        imfs = []
+        residue = signal_tensor.clone()
+
+        for imf_idx in range(self.max_imfs):
+            # Ensemble averaging with added noise
+            ensemble_modes = []
+
+            for _ in range(self.n_ensembles):
+                # Add white noise
+                noise = torch.randn_like(residue) * self.noise_std * torch.std(residue)
+                noisy_signal = residue + noise
+
+                # Sift to get IMF
+                mode = self._sift(noisy_signal)
+                ensemble_modes.append(mode)
+
+            # Average ensemble
+            imf = torch.stack(ensemble_modes).mean(dim=0)
+            imfs.append(imf)
+
+            # Update residue
+            residue = residue - imf
+
+            # Stop if residue is monotonic or too small
+            if torch.std(residue) < 1e-6 * torch.std(signal_tensor):
+                break
+
+        # Pad if we got fewer IMFs than max_imfs
+        while len(imfs) < self.max_imfs:
+            imfs.append(torch.zeros(n, device=self.device))
+
+        # Stack and convert to numpy
+        imfs_tensor = torch.stack(imfs[: self.max_imfs], dim=1)  # (N, max_imfs)
+        return imfs_tensor.cpu().numpy()
+
+
+# ============================================================================
+# Kalman Filter for Time Series Derivatives (State Space Model)
+# ============================================================================
+
+
+class KalmanDerivativeFilter:
+    """
+    Kalman Filter for estimating derivatives (velocity, acceleration) of time series.
+
+    Uses a State Space Model (SSM) where:
+    - State: [value, velocity, acceleration]
+    - Observation: value
+
+    This provides smooth, optimal estimates of derivatives even in noisy data.
+    GPU-accelerated using PyTorch.
+    """
+
+    def __init__(self, process_noise: float = 1e-5, measurement_noise: float = 1e-4, device: str = "cpu"):
+        self.process_noise = process_noise
+        self.measurement_noise = measurement_noise
+        self.device = torch.device(device)
+
+    def filter(self, observations: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Apply Kalman filter to estimate derivatives.
+
+        Args:
+            observations: (batch, seq_len) tensor
+
+        Returns:
+            values: (batch, seq_len) filtered values
+            velocity: (batch, seq_len) first derivative estimates
+            acceleration: (batch, seq_len) second derivative estimates
+        """
+        batch_size, seq_len = observations.shape
+
+        # State transition matrix (constant velocity model)
+        # x_k = F @ x_{k-1} + w, where x = [value, velocity, acceleration]
+        dt = 1.0  # Time step
+        F = torch.tensor(
+            [[1.0, dt, 0.5 * dt**2], [0.0, 1.0, dt], [0.0, 0.0, 1.0]], dtype=torch.float32, device=self.device
+        )
+
+        # Observation matrix (we only observe value)
+        H = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32, device=self.device)
+
+        # Process noise covariance
+        Q = torch.eye(3, device=self.device) * self.process_noise
+
+        # Measurement noise covariance
+        R = torch.tensor([[self.measurement_noise]], dtype=torch.float32, device=self.device)
+
+        # Initialize state and covariance
+        x = torch.zeros(batch_size, 3, 1, device=self.device)  # [value, vel, acc]
+        P = torch.eye(3, device=self.device).unsqueeze(0).repeat(batch_size, 1, 1) * 1.0
+
+        # Storage
+        filtered_values = []
+        filtered_velocity = []
+        filtered_acceleration = []
+
+        for t in range(seq_len):
+            # Prediction step
+            x = F @ x
+            P = F @ P @ F.T + Q
+
+            # Update step
+            z = observations[:, t : t + 1].unsqueeze(-1)  # (batch, 1, 1)
+
+            # Innovation
+            y = z - H @ x  # (batch, 1, 1)
+
+            # Innovation covariance
+            S = H @ P @ H.T + R  # (batch, 1, 1)
+
+            # Kalman gain
+            K = P @ H.T @ torch.inverse(S)  # (batch, 3, 1)
+
+            # State update
+            x = x + K @ y
+
+            # Covariance update
+            I = torch.eye(3, device=self.device).unsqueeze(0)
+            P = (I - K @ H) @ P
+
+            # Store estimates
+            filtered_values.append(x[:, 0, 0])
+            filtered_velocity.append(x[:, 1, 0])
+            filtered_acceleration.append(x[:, 2, 0])
+
+        return (
+            torch.stack(filtered_values, dim=1),
+            torch.stack(filtered_velocity, dim=1),
+            torch.stack(filtered_acceleration, dim=1),
+        )
+
+
+# ============================================================================
+# GARCH Layer
+# ============================================================================
+
+
+class GARCHLayer(nn.Module):
+    """GARCH(1,1) variance model."""
+
+    def __init__(self, init_omega: float = 0.00001, init_alpha: float = 0.1, init_beta: float = 0.85):
+        super().__init__()
+        self.omega_raw = nn.Parameter(torch.tensor(np.log(init_omega), dtype=torch.float32))
+        self.alpha_raw = nn.Parameter(torch.tensor(init_alpha, dtype=torch.float32))
+        self.beta_raw = nn.Parameter(torch.tensor(init_beta, dtype=torch.float32))
+
+    @property
+    def omega(self) -> torch.Tensor:
+        return torch.exp(self.omega_raw)
+
+    @property
+    def alpha(self) -> torch.Tensor:
+        return torch.sigmoid(self.alpha_raw) * 0.5
+
+    @property
+    def beta(self) -> torch.Tensor:
+        return torch.sigmoid(self.beta_raw) * 0.99
+
+    def forward(self, returns: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len = returns.shape
+        omega, alpha, beta = self.omega, self.alpha, self.beta
+        uncond_var = torch.clamp(omega / (1 - alpha - beta + 1e-8), min=1e-10, max=1.0)
+
+        variance_list = [uncond_var.expand(batch_size)]
+        for t in range(1, seq_len):
+            var_t = omega + alpha * returns[:, t - 1] ** 2 + beta * variance_list[-1]
+            variance_list.append(var_t)
+
+        return torch.stack(variance_list, dim=1)
+
+    def get_volatility(self, returns: torch.Tensor) -> torch.Tensor:
+        return torch.sqrt(self.forward(returns) + 1e-8)
+
+
+# ============================================================================
+# GARCH-LSTM Model (Simplified)
+# ============================================================================
+
+
+class GARCHLSTMModel(nn.Module):
+    """GARCH-LSTM model with optional CEEMDAN and Kalman Filter for BTC, SOL, ETH."""
+
+    def __init__(
+        self,
+        hidden_size: int = 64,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+        num_horizons: int = DEFAULT_NUM_HORIZONS,
+        norm_mean: float = 0.0,
+        norm_std: float = 1.0,
+        use_ceemdan: bool = False,
+        num_imfs: int = 6,
+        derivative_weight: float = 1.0,
+    ):
+        super().__init__()
+
+        self.num_horizons = num_horizons
+        self.use_ceemdan = use_ceemdan
+        self.num_imfs = num_imfs
+        self.derivative_weight = derivative_weight
+
+        self.register_buffer("norm_mean", torch.tensor(norm_mean, dtype=torch.float32))
+        self.register_buffer("norm_std", torch.tensor(norm_std, dtype=torch.float32))
+
+        self.garch = GARCHLayer()
+
+        # Kalman filter for derivative estimation
+        self.kalman = KalmanDerivativeFilter(device=str(DEVICE))
+
+        # Input size calculation:
+        # - CEEMDAN: num_imfs (6) + GARCH vol (1) + Kalman derivatives (4) + raw velocity (2) = 13
+        # - Without CEEMDAN: returns (1) + GARCH vol (1) + Kalman derivatives (4) + raw velocity (2) = 8
+        if use_ceemdan:
+            input_size = num_imfs + 1 + 4 + 2  # IMFs + GARCH vol + Kalman(vel+acc x2) + raw vel/acc
+        else:
+            input_size = 1 + 1 + 4 + 2  # returns + GARCH vol + Kalman derivatives + raw derivatives
+
+        self.lstm = nn.LSTM(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0,
+        )
+
+        self.fc_mu = nn.Linear(hidden_size, num_horizons)
+        self.fc_log_sigma = nn.Linear(hidden_size, num_horizons)
+        self.fc_log_nu = nn.Linear(hidden_size, num_horizons)
+
+        self._init_weights()
+
+    def _init_weights(self):
+        for name, param in self.named_parameters():
+            if "weight_ih" in name:
+                nn.init.xavier_uniform_(param.data)
+            elif "weight_hh" in name:
+                nn.init.orthogonal_(param.data)
+            elif "bias" in name:
+                param.data.fill_(0)
+
+    def forward(self, x: torch.Tensor, return_nu: bool = False):
+        """
+        Forward pass with CEEMDAN and Kalman Filter features.
+
+        Args:
+            x: Input tensor
+               - If use_ceemdan: (batch, seq_len, num_imfs)
+               - Else: (batch, seq_len) normalized returns
+        """
+        if self.use_ceemdan:
+            # x is (batch, seq_len, num_imfs)
+            imfs = x
+            batch_size, seq_len, _ = imfs.shape
+
+            # Reconstruct returns from IMFs (sum across IMF dimension)
+            returns = imfs.sum(dim=-1)  # (batch, seq_len)
+        else:
+            # x is (batch, seq_len) - normalized returns
+            returns = x
+            batch_size, seq_len = returns.shape
+
+        # Denormalize for GARCH
+        raw_returns = returns * self.norm_std + self.norm_mean
+        raw_volatility = self.garch.get_volatility(raw_returns)
+
+        # Normalize volatility
+        log_volatility = torch.log(raw_volatility + 1e-8)
+        vol_mean = log_volatility.mean()
+        vol_std = log_volatility.std() + 1e-8
+        normalized_volatility = (log_volatility - vol_mean) / vol_std
+
+        # Kalman filter for smooth derivative estimation
+        _, kalman_velocity, kalman_acceleration = self.kalman.filter(returns)
+
+        # Normalize Kalman derivatives
+        kalman_vel_norm = (kalman_velocity - kalman_velocity.mean()) / (kalman_velocity.std() + 1e-8)
+        kalman_acc_norm = (kalman_acceleration - kalman_acceleration.mean()) / (kalman_acceleration.std() + 1e-8)
+
+        # Raw derivatives for comparison
+        raw_velocity = torch.zeros_like(returns)
+        raw_velocity[:, 1:] = returns[:, 1:] - returns[:, :-1]
+        raw_velocity_norm = (raw_velocity - raw_velocity.mean()) / (raw_velocity.std() + 1e-8)
+
+        raw_acceleration = torch.zeros_like(returns)
+        raw_acceleration[:, 1:] = raw_velocity[:, 1:] - raw_velocity[:, :-1]
+        raw_acc_norm = (raw_acceleration - raw_acceleration.mean()) / (raw_acceleration.std() + 1e-8)
+
+        # Build feature tensor
+        if self.use_ceemdan:
+            # Stack: IMFs + GARCH vol + Kalman derivatives + raw derivatives
+            features = torch.cat(
+                [
+                    imfs,  # (batch, seq_len, num_imfs)
+                    normalized_volatility.unsqueeze(-1),  # (batch, seq_len, 1)
+                    (kalman_vel_norm * self.derivative_weight).unsqueeze(-1),
+                    (kalman_acc_norm * self.derivative_weight).unsqueeze(-1),
+                    (kalman_velocity * self.derivative_weight).unsqueeze(-1),
+                    (kalman_acceleration * self.derivative_weight).unsqueeze(-1),
+                    raw_velocity_norm.unsqueeze(-1),
+                    raw_acc_norm.unsqueeze(-1),
+                ],
+                dim=-1,
+            )  # (batch, seq_len, num_imfs + 1 + 4 + 2)
+        else:
+            # Stack: returns + GARCH vol + Kalman derivatives + raw derivatives
+            features = torch.stack(
+                [
+                    returns,
+                    normalized_volatility,
+                    kalman_vel_norm * self.derivative_weight,
+                    kalman_acc_norm * self.derivative_weight,
+                    kalman_velocity * self.derivative_weight,
+                    kalman_acceleration * self.derivative_weight,
+                    raw_velocity_norm,
+                    raw_acc_norm,
+                ],
+                dim=-1,
+            )  # (batch, seq_len, 8)
+
+        # LSTM
+        lstm_out, _ = self.lstm(features)
+        last_hidden = lstm_out[:, -1, :]
+
+        # Outputs
+        mu = self.fc_mu(last_hidden)
+        log_sigma = self.fc_log_sigma(last_hidden)
+        sigma = torch.nn.functional.softplus(log_sigma) + 1e-6
+
+        if return_nu:
+            log_nu = self.fc_log_nu(last_hidden)
+            nu = torch.clamp(torch.nn.functional.softplus(log_nu) + 2.1, min=2.1, max=30.0)
+            return mu, sigma, nu
+
+        return mu, sigma
+
+
+# ============================================================================
+# Student-t Tracker Configuration
+# ============================================================================
 
 SECONDS_PER_DAY = 24 * 60 * 60
 DEFAULT_SUPPORTED_ASSETS = ["BTC", "SOL", "ETH", "XAUT", "SPYX", "NVDAX", "TSLAX", "AAPLX", "GOOGLX"]
@@ -39,18 +476,15 @@ ROUND_STEPS: Dict[str, List[int]] = {
     "24h": [300, 3600, 21600, 86400],
 }
 
-HORIZON_ROUND_WEIGHT: Dict[str, float] = {
-    "1h": 6.0,
-    "24h": 1.0,
-}
+# Assets using GARCH-LSTM
+GARCH_LSTM_ASSETS = ["BTC", "SOL", "ETH"]
 
 # Default degrees of freedom for Student-t
-# Lower df = heavier tails (more extreme events expected)
 ASSET_DF_PRIORS: Dict[str, Dict[str, float]] = {
     "BTC": {"1h": 4.0, "24h": 5.0},
-    "SOL": {"1h": 3.5, "24h": 4.5},  # More volatile
+    "SOL": {"1h": 3.5, "24h": 4.5},
     "ETH": {"1h": 4.0, "24h": 5.0},
-    "XAUT": {"1h": 6.0, "24h": 8.0},  # Less volatile, closer to normal
+    "XAUT": {"1h": 6.0, "24h": 8.0},
     "SPYX": {"1h": 7.0, "24h": 10.0},
     "NVDAX": {"1h": 5.0, "24h": 6.0},
     "TSLAX": {"1h": 4.5, "24h": 5.5},
@@ -81,21 +515,8 @@ class HorizonParams:
     mean_shrinkage: float
     sigma_multiplier: float
     horizon_slope: float
-    df: float  # degrees of freedom
+    df: float
     regime_beta: float
-
-
-@dataclass(frozen=True)
-class SampleBlock:
-    asset: str
-    horizon_key: str
-    step: int
-    lead: np.ndarray
-    mu_ref: np.ndarray
-    sigma_ref: np.ndarray
-    vol_ratio: np.ndarray
-    skew_ref: np.ndarray
-    y: np.ndarray
 
 
 def _horizon_key(horizon: int) -> str:
@@ -103,119 +524,89 @@ def _horizon_key(horizon: int) -> str:
 
 
 def _student_t_crps(mu: np.ndarray, sigma: np.ndarray, df: float, y: np.ndarray) -> np.ndarray:
-    """
-    CRPS for Student-t distribution using numerical integration approximation.
-    For large df (>30), approaches Gaussian CRPS.
-    """
     df = float(np.clip(df, 2.1, 50.0))
     sigma = np.maximum(sigma, 1e-12)
-
-    # Standardize
     z = (y - mu) / sigma
-
-    # For Student-t CRPS, we use the formula:
-    # CRPS = sigma * [z * (2*F(z) - 1) + 2*f(z) * ((df+z^2)/(df-1)) - 2*sqrt(df)/(df-1) * beta(0.5, df/2)]
-    # where F is CDF, f is PDF, beta is beta function
-
-    # CDF and PDF
     F_z = stats.t.cdf(z, df)
     f_z = stats.t.pdf(z, df)
-
-    # Beta function term
     beta_term = special.beta(0.5, df / 2.0)
-
-    # CRPS formula
     term1 = z * (2.0 * F_z - 1.0)
     term2 = 2.0 * f_z * (df + z * z) / (df - 1.0)
     term3 = 2.0 * np.sqrt(df) / (df - 1.0) * beta_term
-
     crps = sigma * (term1 + term2 - term3)
     return crps
 
 
-def _rolling_mean_std(values: np.ndarray, window: int) -> Tuple[np.ndarray, np.ndarray]:
-    if window <= 1 or len(values) < window:
-        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-    x = values.astype(np.float64)
-    csum = np.concatenate(([0.0], np.cumsum(x)))
-    csum2 = np.concatenate(([0.0], np.cumsum(x * x)))
-
-    win_sum = csum[window:] - csum[:-window]
-    win_sum2 = csum2[window:] - csum2[:-window]
-
-    mean = win_sum / window
-    var = np.maximum(win_sum2 / window - mean * mean, 1e-12)
-    std = np.sqrt(var)
-    return mean, std
+# ============================================================================
+# Hybrid Tracker
+# ============================================================================
 
 
-def _ewma_volatility(values: np.ndarray, alpha: float = 0.12) -> np.ndarray:
-    if len(values) == 0:
-        return np.array([], dtype=np.float64)
-    alpha = float(np.clip(alpha, 0.01, 0.5))
-    v = np.zeros(len(values), dtype=np.float64)
-    v[0] = values[0] * values[0]
-    for i in range(1, len(values)):
-        r2 = values[i] * values[i]
-        v[i] = alpha * r2 + (1.0 - alpha) * v[i - 1]
-    return np.sqrt(np.maximum(v, 1e-12))
+class HybridTracker(TrackerBase):
+    """GARCH-LSTM for BTC/SOL/ETH, Student-t for others."""
 
-
-def _baseline_block_crps(block: SampleBlock) -> np.ndarray:
-    """Baseline: Student-t with df=5"""
-    mu_b = np.zeros_like(block.y)
-    sigma_b = np.maximum(block.sigma_ref, 1e-6)
-    return _student_t_crps(mu_b, sigma_b, 5.0, block.y)
-
-
-class StudentTTracker(TrackerBase):
     def __init__(self):
         super().__init__()
-
         self.supported_assets = list(DEFAULT_SUPPORTED_ASSETS)
 
-        self.history_days = 16
-        self.eval_days = 7
-        self.refresh_interval = timedelta(hours=24)
-        self.max_samples_per_lead = 500
+        # GARCH-LSTM models
+        self.garch_models: Dict[str, nn.Module] = {}
+        self.garch_normalize_mean: Dict[str, float] = {}
+        self.garch_normalize_std: Dict[str, float] = {}
+        self.garch_is_trained: Dict[str, bool] = {}
 
+        # Load GARCH-LSTM models
+        self._load_garch_models()
+
+        # Student-t parameters (for non-GARCH assets)
         self.params_by_step: Dict[str, Dict[int, HorizonParams]] = {
             hk: {step: HorizonParams(**DEFAULT_PARAMS[hk]) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
         }
-
-        # Asset-specific sigma multipliers
-        self.asset_step_sigma: Dict[str, Dict[str, Dict[int, float]]] = {
-            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-            for asset in self.supported_assets
-        }
-
-        # Asset-specific degrees of freedom
-        self.asset_step_df: Dict[str, Dict[str, Dict[int, float]]] = {
-            asset: {
-                hk: {step: ASSET_DF_PRIORS.get(asset, {}).get(hk, DEFAULT_PARAMS[hk]["df"]) for step in ROUND_STEPS[hk]}
-                for hk in HORIZON_KEYS
-            }
-            for asset in self.supported_assets
-        }
-
-        # Step-level repairs
-        self.step_sigma_repair: Dict[str, Dict[int, float]] = {
-            hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
-        }
-        self.step_df_repair: Dict[str, Dict[int, float]] = {
-            hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
-        }
-
         self.default_sigma_by_asset: Dict[str, float] = {asset: 1.0 for asset in self.supported_assets}
-
-        self.last_calibration_at: Optional[datetime] = None
-        self.last_calibration_score: Optional[float] = None
-
         self._price_cache: Dict[Tuple[str, int, int], np.ndarray] = {}
-        self._latest_blocks: List[SampleBlock] = []
-        self._global_vol_cache_at: Optional[datetime] = None
-        self._global_vol_factor_cache: Dict[int, float] = {}
+
+    def _load_garch_models(self):
+        """Load GARCH-LSTM models for BTC, SOL, ETH."""
+        for asset in GARCH_LSTM_ASSETS:
+            model_path = DEFAULT_MODEL_DIR / f"garch_lstm_{asset}.pt"
+
+            if model_path.exists():
+                try:
+                    checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
+
+                    if isinstance(checkpoint, dict):
+                        norm_mean = checkpoint.get("normalize_mean", 0.0)
+                        norm_std = checkpoint.get("normalize_std", 1.0)
+                        num_horizons = checkpoint.get("num_horizons", DEFAULT_NUM_HORIZONS)
+                        hidden_size = checkpoint.get("hidden_size", 64)
+                        num_layers = checkpoint.get("num_layers", 2)
+                        use_ceemdan = checkpoint.get("use_ceemdan", False)
+                        num_imfs = checkpoint.get("num_imfs", 0)
+
+                        model = GARCHLSTMModel(
+                            hidden_size=hidden_size,
+                            num_layers=num_layers,
+                            num_horizons=num_horizons,
+                            norm_mean=norm_mean,
+                            norm_std=norm_std,
+                            use_ceemdan=use_ceemdan,
+                            num_imfs=num_imfs,
+                        ).to(DEVICE)
+
+                        model.load_state_dict(checkpoint["model_state_dict"])
+                        model.eval()
+
+                        self.garch_models[asset] = model
+                        self.garch_normalize_mean[asset] = norm_mean
+                        self.garch_normalize_std[asset] = norm_std
+                        self.garch_is_trained[asset] = True
+
+                        print(f"✓ Loaded GARCH-LSTM for {asset}")
+                except Exception as e:
+                    print(f"✗ Failed to load GARCH-LSTM for {asset}: {e}")
+                    self.garch_is_trained[asset] = False
+            else:
+                self.garch_is_trained[asset] = False
 
     def _fetch_prices(self, asset: str, days: int, resolution: int) -> np.ndarray:
         key = (asset, days, resolution)
@@ -240,471 +631,133 @@ class StudentTTracker(TrackerBase):
         self._price_cache[key] = arr
         return arr
 
-    def _build_sample_block(self, asset: str, horizon_key: str, step: int) -> Optional[SampleBlock]:
-        prices = self._fetch_prices(asset, self.history_days, step)
+    def predict(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
+        if step <= 0 or horizon <= 0 or horizon < step:
+            return []
 
-        horizon_sec = HORIZON_1H if horizon_key == "1h" else HORIZON_24H
-        k_max = max(1, horizon_sec // step)
-
-        min_prices = max(10, k_max + 6)
-        if len(prices) < min_prices:
-            return None
-
-        returns = np.diff(prices)
-        n = len(returns)
-        if n < max(8, k_max + 4):
-            return None
-
-        long_win = max(4, int((3 * 3600) // step))
-        short_win = max(2, int((1 * 3600) // step))
-
-        if n <= max(long_win, short_win) + k_max + 2:
-            return None
-
-        mean_long, std_long = _rolling_mean_std(returns, long_win)
-        _, std_short = _rolling_mean_std(returns, short_win)
-        ewma_sigma = _ewma_volatility(returns, alpha=0.12)
-
-        if len(mean_long) == 0 or len(std_long) == 0 or len(std_short) == 0 or len(ewma_sigma) == 0:
-            return None
-
-        start_anchor = max(long_win - 1, short_win - 1)
-        end_anchor = n - k_max - 1
-        if end_anchor <= start_anchor:
-            return None
-
-        eval_anchors = int((self.eval_days * SECONDS_PER_DAY) // step)
-        start_anchor = max(start_anchor, end_anchor - eval_anchors)
-
-        lead_all: List[np.ndarray] = []
-        mu_all: List[np.ndarray] = []
-        sigma_all: List[np.ndarray] = []
-        vol_ratio_all: List[np.ndarray] = []
-        skew_all: List[np.ndarray] = []
-        y_all: List[np.ndarray] = []
-
-        for lead in range(1, k_max + 1):
-            i_idx = np.arange(start_anchor, end_anchor + 1, dtype=np.int64)
-            valid = i_idx + lead < n
-            i_idx = i_idx[valid]
-            if len(i_idx) == 0:
-                continue
-
-            if len(i_idx) > self.max_samples_per_lead:
-                take = np.linspace(0, len(i_idx) - 1, self.max_samples_per_lead, dtype=np.int64)
-                i_idx = i_idx[take]
-
-            j_long = i_idx - (long_win - 1)
-            j_short = i_idx - (short_win - 1)
-
-            mu_ref = mean_long[j_long]
-            sigma_roll = np.maximum(std_long[j_long], 1e-6)
-            sigma_ewma = np.maximum(ewma_sigma[i_idx], 1e-6)
-            sigma_ref = np.maximum(0.50 * sigma_roll + 0.50 * sigma_ewma, 1e-6)
-            short_std = np.maximum(std_short[j_short], 1e-6)
-            vol_ratio = np.clip((short_std / sigma_roll) * (sigma_ewma / sigma_roll), 0.4, 2.5)
-            skew_ref = np.clip(mu_ref / sigma_ref, -2.5, 2.5)
-
-            y = returns[i_idx + lead]
-
-            lead_all.append(np.full_like(mu_ref, float(lead), dtype=np.float64))
-            mu_all.append(mu_ref)
-            sigma_all.append(sigma_ref)
-            vol_ratio_all.append(vol_ratio)
-            skew_all.append(skew_ref)
-            y_all.append(y)
-
-        if not y_all:
-            return None
-
-        return SampleBlock(
-            asset=asset,
-            horizon_key=horizon_key,
-            step=step,
-            lead=np.concatenate(lead_all),
-            mu_ref=np.concatenate(mu_all),
-            sigma_ref=np.concatenate(sigma_all),
-            vol_ratio=np.concatenate(vol_ratio_all),
-            skew_ref=np.concatenate(skew_all),
-            y=np.concatenate(y_all),
-        )
-
-    def _collect_blocks(self) -> List[SampleBlock]:
-        self._price_cache.clear()
-        blocks: List[SampleBlock] = []
-
-        all_allowed_assets = set(SUPPORTED_ASSETS_BY_HORIZON["1h"]) | set(SUPPORTED_ASSETS_BY_HORIZON["24h"])
-        for asset in self.supported_assets:
-            if asset not in all_allowed_assets:
-                continue
-
-            px60 = self._fetch_prices(asset, days=7, resolution=60)
-            if len(px60) > 10:
-                self.default_sigma_by_asset[asset] = max(float(np.std(np.diff(px60))), 1e-3)
-
-            for hk in HORIZON_KEYS:
-                if asset not in SUPPORTED_ASSETS_BY_HORIZON[hk]:
-                    continue
-                for step in ROUND_STEPS[hk]:
-                    block = self._build_sample_block(asset=asset, horizon_key=hk, step=step)
-                    if block is not None:
-                        blocks.append(block)
-
-        self._latest_blocks = blocks
-        return blocks
-
-    def _predict_arrays(
-        self,
-        params: HorizonParams,
-        block: SampleBlock,
-        sigma_asset_mult: float,
-        df_mult: float = 1.0,
-    ) -> Tuple[np.ndarray, np.ndarray, float]:
-        mu = params.mean_shrinkage * block.mu_ref
-
-        regime_factor = np.power(block.vol_ratio, params.regime_beta)
-        sigma = (
-            params.sigma_multiplier
-            * sigma_asset_mult
-            * block.sigma_ref
-            * (1.0 + params.horizon_slope * (block.lead - 1.0))
-            * regime_factor
-        )
-        sigma = np.maximum(sigma, 1e-6)
-
-        df = float(np.clip(params.df * df_mult, 2.1, 50.0))
-
-        return mu, sigma, df
-
-    def _fit_step_params(self, blocks: List[SampleBlock], horizon_key: str, step: int) -> HorizonParams:
-        step_blocks = [b for b in blocks if b.horizon_key == horizon_key and b.step == step]
-        if not step_blocks:
-            return HorizonParams(**DEFAULT_PARAMS[horizon_key])
-
-        if horizon_key == "1h":
-            mean_grid = [0.05, 0.10, 0.20]
-            sigma_grid = [0.95, 1.05, 1.15, 1.30]
-            df_grid = [3.0, 4.0, 5.0, 7.0]
-        else:
-            mean_grid = [0.10, 0.20, 0.35]
-            sigma_grid = [0.80, 0.95, 1.10]
-            df_grid = [4.0, 6.0, 8.0, 12.0]
-
-        slope_grid = [0.0, 0.01, 0.02]
-        regime_grid = [0.0, 0.4, 0.8]
-
-        default = HorizonParams(**DEFAULT_PARAMS[horizon_key])
-        best = default
-        best_score = float("inf")
-        baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in step_blocks}
-
-        # Grid search
-        for mean_shrinkage in mean_grid:
-            for sigma_multiplier in sigma_grid:
-                for df in df_grid:
-                    for horizon_slope in slope_grid:
-                        for regime_beta in regime_grid:
-                            candidate = HorizonParams(
-                                mean_shrinkage=mean_shrinkage,
-                                sigma_multiplier=sigma_multiplier,
-                                horizon_slope=horizon_slope,
-                                df=df,
-                                regime_beta=regime_beta,
-                            )
-
-                            ratio_acc = []
-                            for block in step_blocks:
-                                mu, sigma, df_use = self._predict_arrays(
-                                    params=candidate,
-                                    block=block,
-                                    sigma_asset_mult=1.0,
-                                    df_mult=1.0,
-                                )
-                                crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
-                                ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
-
-                            score = float(np.mean(ratio_acc))
-                            if score < best_score:
-                                best_score = score
-                                best = candidate
-
-        return best
-
-    def _fit_asset_step_calibration(
-        self,
-        blocks: List[SampleBlock],
-        params_by_step: Dict[str, Dict[int, HorizonParams]],
-    ) -> Tuple[Dict[str, Dict[str, Dict[int, float]]], Dict[str, Dict[str, Dict[int, float]]]]:
-        sigma_result: Dict[str, Dict[str, Dict[int, float]]] = {
-            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-            for asset in self.supported_assets
-        }
-        df_result: Dict[str, Dict[str, Dict[int, float]]] = {
-            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-            for asset in self.supported_assets
-        }
-
-        for asset in self.supported_assets:
-            for hk in HORIZON_KEYS:
-                sigma_grid = [0.70, 0.85, 1.00, 1.15, 1.35]
-                df_mult_grid = [0.70, 0.85, 1.00, 1.20, 1.50]
-
-                for step in ROUND_STEPS[hk]:
-                    subset = [b for b in blocks if b.asset == asset and b.horizon_key == hk and b.step == step]
-                    if not subset:
-                        continue
-                    baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in subset}
-
-                    best_sigma = 1.0
-                    best_df = 1.0
-                    best_score = float("inf")
-
-                    for sigma_mult in sigma_grid:
-                        for df_mult in df_mult_grid:
-                            ratio_acc = []
-                            for block in subset:
-                                mu, sigma, df_use = self._predict_arrays(
-                                    params=params_by_step[hk][step],
-                                    block=block,
-                                    sigma_asset_mult=sigma_mult,
-                                    df_mult=df_mult,
-                                )
-                                crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
-                                ratio_acc.append(crps_model_mean / baseline_by_block[id(block)])
-
-                            score = float(np.mean(ratio_acc))
-                            if score < best_score:
-                                best_score = score
-                                best_sigma = float(sigma_mult)
-                                best_df = float(df_mult)
-
-                    sigma_result[asset][hk][step] = best_sigma
-                    df_result[asset][hk][step] = best_df
-
-        return sigma_result, df_result
-
-    def _fit_all_calibration(
-        self,
-    ) -> Tuple[
-        Dict[str, Dict[int, HorizonParams]],
-        Dict[str, Dict[str, Dict[int, float]]],
-        Dict[str, Dict[str, Dict[int, float]]],
-        Dict[str, Dict[int, float]],
-        Dict[str, Dict[int, float]],
-        Optional[float],
-    ]:
-        blocks = self._collect_blocks()
-        if not blocks:
-            return (
-                {hk: {step: HorizonParams(**DEFAULT_PARAMS[hk]) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS},
-                {
-                    asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-                    for asset in self.supported_assets
-                },
-                {
-                    asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-                    for asset in self.supported_assets
-                },
-                {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS},
-                {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS},
-                None,
-            )
-
-        params_by_step = {
-            hk: {step: self._fit_step_params(blocks, hk, step) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
-        }
-        sigma_by_asset_step, df_by_asset_step = self._fit_asset_step_calibration(blocks, params_by_step)
-
-        # Calculate score
-        weighted_scores = []
-        weight_sum = 0.0
-        baseline_by_block = {id(b): max(float(np.mean(_baseline_block_crps(b))), 1e-9) for b in blocks}
-        for block in blocks:
-            p = params_by_step[block.horizon_key][block.step]
-            sigma_mult = sigma_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
-            df_mult = df_by_asset_step.get(block.asset, {}).get(block.horizon_key, {}).get(block.step, 1.0)
-            mu, sigma, df_use = self._predict_arrays(p, block, sigma_mult, df_mult)
-            crps_model_mean = float(np.mean(_student_t_crps(mu, sigma, df_use, block.y)))
-            ratio = crps_model_mean / baseline_by_block[id(block)]
-            w = HORIZON_ROUND_WEIGHT.get(block.horizon_key, 1.0)
-            weighted_scores.append(w * ratio)
-            weight_sum += w
-
-        score = (float(np.sum(weighted_scores)) / weight_sum) if weighted_scores and weight_sum > 0 else None
-
-        # Dummy step repairs (not implemented for simplicity)
-        step_sigma_repair = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-        step_df_repair = {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
-
-        return params_by_step, sigma_by_asset_step, df_by_asset_step, step_sigma_repair, step_df_repair, score
-
-    def _maybe_refresh_calibration(self) -> None:
-        now = datetime.now(timezone.utc)
-        if self.last_calibration_at and (now - self.last_calibration_at) < self.refresh_interval:
-            return
-
-        params, sigma_by_asset_step, df_by_asset_step, step_sigma_repair, step_df_repair, score = (
-            self._fit_all_calibration()
-        )
-        self.params_by_step = params
-        self.asset_step_sigma = sigma_by_asset_step
-        self.asset_step_df = df_by_asset_step
-        self.step_sigma_repair = step_sigma_repair
-        self.step_df_repair = step_df_repair
-        self.last_calibration_score = score
-        self.last_calibration_at = now
-
-    def _estimate_live_stats(self, asset: str, step: int) -> Tuple[float, float, float]:
-        prices = self._fetch_prices(asset, days=3, resolution=step)
-        native_step = step
-
-        if len(prices) < 20:
-            prices = self._fetch_prices(asset, days=3, resolution=300)
-            native_step = 300
-
-        if len(prices) < 20:
-            return 0.0, self.default_sigma_by_asset.get(asset, 1.0), 1.0
-
-        returns = np.diff(prices)
-        if len(returns) < 10:
-            return 0.0, self.default_sigma_by_asset.get(asset, 1.0), 1.0
-
-        long_win = max(16, int((3 * 3600) // native_step))
-        short_win = max(4, int((1 * 3600) // native_step))
-
-        long_slice = returns[-min(len(returns), long_win) :]
-        short_slice = returns[-min(len(returns), short_win) :]
-        ewma_sigma = _ewma_volatility(returns, alpha=0.12)
-        sigma_ewma = float(max(ewma_sigma[-1], 1e-6)) if len(ewma_sigma) else 1e-6
-
-        mu = float(np.mean(long_slice))
-        sigma_long = max(float(np.std(long_slice)), 1e-6)
-        sigma = max(0.50 * sigma_long + 0.50 * sigma_ewma, 1e-6)
-        vol_short = max(float(np.std(short_slice)), 1e-6)
-        vol_ratio = float(np.clip((vol_short / sigma_long) * (sigma_ewma / sigma_long), 0.4, 2.5))
-
-        if native_step != step:
-            scale = step / float(native_step)
-            mu *= scale
-            sigma *= np.sqrt(scale)
-
-        return mu, sigma, vol_ratio
-
-    def _global_vol_factor(self, step: int) -> float:
-        now = datetime.now(timezone.utc)
-        if self._global_vol_cache_at and (now - self._global_vol_cache_at) < timedelta(minutes=5):
-            if step in self._global_vol_factor_cache:
-                return self._global_vol_factor_cache[step]
-
-        ratios = []
-        for a in self.supported_assets:
-            px = self._fetch_prices(a, days=1, resolution=step)
-            if len(px) < 20:
-                continue
-            r = np.diff(px)
-            if len(r) < 8:
-                continue
-            short_n = max(3, min(len(r), int((30 * 60) // step)))
-            long_n = max(short_n + 2, min(len(r), int((6 * 3600) // step)))
-            s_short = float(np.std(r[-short_n:]))
-            s_long = float(np.std(r[-long_n:]))
-            if s_short > 0 and s_long > 0:
-                ratios.append(s_short / s_long)
-
-        factor = float(np.clip(np.median(ratios), 0.85, 1.25)) if ratios else 1.0
-        self._global_vol_factor_cache[step] = factor
-        self._global_vol_cache_at = now
-        return factor
-
-    def _fallback_distributions(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
-        count = max(1, horizon // max(step, 1))
-        sigma = max(self.default_sigma_by_asset.get(asset, 1.0), 1e-3)
         hk = _horizon_key(horizon)
-        p = self.params_by_step.get(hk, {}).get(step, HorizonParams(**DEFAULT_PARAMS[hk]))
-        df = float(np.clip(p.df, 2.1, 50.0))
+        if asset not in SUPPORTED_ASSETS_BY_HORIZON[hk]:
+            return []
 
-        out: List[Dict[str, Any]] = []
-        for k in range(1, count + 1):
-            sigma_k = sigma * (1.0 + 0.02 * (k - 1))
-            out.append(
+        # Use GARCH-LSTM for BTC, SOL, ETH
+        if asset in GARCH_LSTM_ASSETS and self.garch_is_trained.get(asset, False):
+            return self._predict_garch_lstm(asset, horizon, step)
+
+        # Use Student-t for other assets
+        return self._predict_student_t(asset, horizon, step)
+
+    def _predict_garch_lstm(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
+        """GARCH-LSTM prediction for BTC, SOL, ETH."""
+        price_points = self.prices.get_prices(asset, days=3, resolution=MODEL_RESOLUTION)
+        if not price_points:
+            return self._predict_student_t(asset, horizon, step)
+
+        _, past_prices = zip(*price_points)
+        past_prices = np.array(past_prices)
+        last_price = float(past_prices[-1])
+
+        if last_price <= 0:
+            return self._predict_student_t(asset, horizon, step)
+
+        valid_mask = past_prices[:-1] > 0
+        log_returns = np.log(past_prices[1:][valid_mask] / past_prices[:-1][valid_mask])
+        log_returns = log_returns[np.isfinite(log_returns)]
+
+        if len(log_returns) < 48:
+            return self._predict_student_t(asset, horizon, step)
+
+        model = self.garch_models[asset]
+        norm_mean = self.garch_normalize_mean[asset]
+        norm_std = self.garch_normalize_std[asset]
+
+        # Normalize and create input
+        normalized_returns = (log_returns - norm_mean) / norm_std
+        input_seq = normalized_returns[-48:]
+        input_tensor = torch.FloatTensor(input_seq).reshape(1, 48).to(DEVICE)
+
+        try:
+            with torch.no_grad():
+                mu_norm, sigma_norm, nu = model(input_tensor, return_nu=True)
+                mu_norm = mu_norm.cpu().numpy().flatten()
+                sigma_norm = sigma_norm.cpu().numpy().flatten()
+                nu = nu.cpu().numpy().flatten()
+        except Exception:
+            return self._predict_student_t(asset, horizon, step)
+
+        # Denormalize
+        mu_L_raw = mu_norm * norm_std + norm_mean
+        sigma_L_raw = sigma_norm * norm_std
+
+        num_segments = horizon // step
+        distributions = []
+
+        for k in range(1, num_segments + 1):
+            if k - 1 < len(mu_L_raw):
+                mu_L = float(mu_L_raw[k - 1])
+                sigma_L = float(sigma_L_raw[k - 1])
+                df = float(max(2.1, nu[k - 1]))
+            else:
+                mu_L = float(mu_L_raw[-1])
+                sigma_L = float(sigma_L_raw[-1])
+                df = float(max(2.1, nu[-1]))
+
+            loc = float(last_price * mu_L)
+            scale = float(last_price * max(sigma_L, 1e-8))
+
+            distributions.append(
                 {
                     "step": k * step,
                     "type": "builtin",
                     "name": "t",
                     "params": {
-                        "loc": 0.0,
-                        "scale": float(max(sigma_k, 1e-6)),
+                        "loc": loc,
+                        "scale": scale,
                         "df": df,
                     },
                 }
             )
-        return out
 
-    def predict(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
-        if step <= 0 or horizon <= 0 or horizon < step:
+        return distributions
+
+    def _predict_student_t(self, asset: str, horizon: int, step: int) -> List[Dict[str, Any]]:
+        """Student-t prediction for other assets."""
+        hk = _horizon_key(horizon)
+        params = self.params_by_step.get(hk, {}).get(step, HorizonParams(**DEFAULT_PARAMS[hk]))
+
+        prices = self._fetch_prices(asset, days=2, resolution=step)
+        if len(prices) < 20:
             return []
 
-        try:
-            self._maybe_refresh_calibration()
+        returns = np.diff(prices)
+        if len(returns) < 10:
+            return []
 
-            hk = _horizon_key(horizon)
-            if asset not in SUPPORTED_ASSETS_BY_HORIZON[hk]:
-                return []
+        mu = float(np.mean(returns))
+        sigma = max(float(np.std(returns)), 1e-6)
+        df = float(np.clip(params.df, 2.1, 50.0))
 
-            params = self.params_by_step.get(hk, {}).get(step, HorizonParams(**DEFAULT_PARAMS[hk]))
-            asset_sigma = self.asset_step_sigma.get(asset, {}).get(hk, {}).get(step, 1.0)
-            asset_df_mult = self.asset_step_df.get(asset, {}).get(hk, {}).get(step, 1.0)
+        num_segments = horizon // step
+        outputs = []
 
-            mu_ref, sigma_ref, vol_ratio = self._estimate_live_stats(asset, step)
+        for k in range(1, num_segments + 1):
+            mu_k = params.mean_shrinkage * mu
+            sigma_k = params.sigma_multiplier * sigma * (1.0 + params.horizon_slope * (k - 1))
+            sigma_k = float(max(sigma_k, 1e-6))
 
-            if not np.isfinite(mu_ref) or not np.isfinite(sigma_ref) or sigma_ref <= 0:
-                return self._fallback_distributions(asset, horizon, step)
+            outputs.append(
+                {
+                    "step": k * step,
+                    "type": "builtin",
+                    "name": "t",
+                    "params": {
+                        "loc": float(mu_k),
+                        "scale": sigma_k,
+                        "df": df,
+                    },
+                }
+            )
 
-            global_vol = self._global_vol_factor(step)
-            if hk == "1h":
-                global_vol = 1.0 + 0.5 * (global_vol - 1.0)
-            elif hk == "24h":
-                global_vol = 1.0 + 0.20 * (global_vol - 1.0)
-
-            num_segments = horizon // step
-            outputs: List[Dict[str, Any]] = []
-
-            for k in range(1, num_segments + 1):
-                mu_k = params.mean_shrinkage * mu_ref
-                regime_factor = float(np.power(vol_ratio, params.regime_beta))
-                sigma_k = (
-                    params.sigma_multiplier
-                    * asset_sigma
-                    * sigma_ref
-                    * (1.0 + params.horizon_slope * (k - 1))
-                    * regime_factor
-                    * global_vol
-                )
-                sigma_k = float(max(sigma_k, 1e-6))
-
-                df_k = float(np.clip(params.df * asset_df_mult, 2.1, 50.0))
-
-                outputs.append(
-                    {
-                        "step": k * step,
-                        "type": "builtin",
-                        "name": "t",
-                        "params": {
-                            "loc": float(mu_k),
-                            "scale": sigma_k,
-                            "df": df_k,
-                        },
-                    }
-                )
-
-            if not outputs:
-                return self._fallback_distributions(asset, horizon, step)
-
-            return outputs
-
-        except Exception:
-            return self._fallback_distributions(asset, horizon, step)
+        return outputs
 
 
-# Competition entry point
-Tracker = StudentTTracker
+Tracker = HybridTracker
