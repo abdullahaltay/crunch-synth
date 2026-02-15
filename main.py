@@ -629,7 +629,8 @@ class StudentTTracker(TrackerBase):
             out.append(
                 {
                     "step": k * step,
-                    "type": "t",
+                    "type": "builtin",
+                    "name": "t",
                     "params": {
                         "loc": 0.0,
                         "scale": float(max(sigma_k, 1e-6)),
@@ -686,7 +687,8 @@ class StudentTTracker(TrackerBase):
                 outputs.append(
                     {
                         "step": k * step,
-                        "type": "t",
+                        "type": "builtin",
+                        "name": "t",
                         "params": {
                             "loc": float(mu_k),
                             "scale": sigma_k,
