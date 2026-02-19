@@ -44,6 +44,12 @@ HORIZON_ROUND_WEIGHT: Dict[str, float] = {
     "1h": 6.0,  # every 12 minutes
     "24h": 1.0,  # every 60 minutes
 }
+TARGET_BUCKET_OVERRIDES: List[Tuple[str, str, int]] = [
+    ("BTC", "1h", 1800),
+    ("SOL", "1h", 1800),
+    ("ETH", "1h", 1800),
+    ("XAUT", "1h", 1800),
+]
 
 ASSET_GARCH_PRIORS: Dict[str, Dict[str, float]] = {
     "BTC": {"alpha": 0.10, "beta": 0.86},
@@ -225,6 +231,7 @@ class GaussianStepTracker(TrackerBase):
 
         self.history_days = 16
         self.eval_days = 7
+        self.eval_offset_days = 0
         self.refresh_interval = timedelta(hours=24)  # Reduced from 6h to prevent prediction timeouts
         self.max_samples_per_lead = 500
 
@@ -244,6 +251,14 @@ class GaussianStepTracker(TrackerBase):
         }
         self.step_tail_repair: Dict[str, Dict[int, float]] = {
             hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
+        }
+        self.asset_step_sigma_override: Dict[str, Dict[str, Dict[int, float]]] = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
+        }
+        self.asset_step_tail_override: Dict[str, Dict[str, Dict[int, float]]] = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
         }
 
         self.default_sigma_by_asset: Dict[str, float] = {asset: 1.0 for asset in self.supported_assets}
@@ -320,7 +335,8 @@ class GaussianStepTracker(TrackerBase):
             return None
 
         start_anchor = max(long_win - 1, short_win - 1)
-        end_anchor = n - k_max - 1
+        eval_offset_anchors = int((self.eval_offset_days * SECONDS_PER_DAY) // step)
+        end_anchor = n - k_max - 1 - eval_offset_anchors
         if end_anchor <= start_anchor:
             return None
 
@@ -451,12 +467,14 @@ class GaussianStepTracker(TrackerBase):
         sigma_asset_mult: float,
         tail_weight_mult: float = 1.0,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        sigma_override, tail_override = self._bucket_override(block.asset, block.horizon_key, block.step)
         mu = params.mean_shrinkage * block.mu_ref
 
         regime_factor = np.power(block.vol_ratio, params.regime_beta)
         sigma = (
             params.sigma_multiplier
             * sigma_asset_mult
+            * sigma_override
             * block.sigma_ref
             * (1.0 + params.horizon_slope * (block.lead - 1.0))
             * regime_factor
@@ -466,10 +484,14 @@ class GaussianStepTracker(TrackerBase):
         downside_boost = np.clip(1.0 + 0.9 * np.maximum(block.downside_ref - 0.5, 0.0), 0.8, 1.6)
         tail_cap = 0.45 if block.horizon_key == "1h" else 0.40
         tail_weight = float(
-            np.clip(params.tail_weight * tail_weight_mult * float(np.mean(downside_boost)), 0.01, tail_cap)
+            np.clip(params.tail_weight * tail_weight_mult * tail_override * float(np.mean(downside_boost)), 0.01, tail_cap)
         )
         tail_sigma = np.maximum(sigma * params.tail_sigma_mult, 1e-6)
-        tail_mu = mu + np.clip(block.skew_ref, -2.0, 2.0) * 0.18 * sigma
+        skew_coef = 0.18
+        if block.horizon_key == "1h" and block.step == 1800 and block.asset in {"SOL", "ETH"}:
+            # Reduce aggressive skew shift for weak 1h/1800 buckets.
+            skew_coef = 0.10
+        tail_mu = mu + np.clip(block.skew_ref, -2.0, 2.0) * skew_coef * sigma
 
         return mu, sigma, tail_mu, tail_sigma, tail_weight
 
@@ -508,6 +530,11 @@ class GaussianStepTracker(TrackerBase):
         ]
         return float(np.mean(vals))
 
+    def _bucket_override(self, asset: str, horizon_key: str, step: int) -> Tuple[float, float]:
+        sigma_ov = self.asset_step_sigma_override.get(asset, {}).get(horizon_key, {}).get(step, 1.0)
+        tail_ov = self.asset_step_tail_override.get(asset, {}).get(horizon_key, {}).get(step, 1.0)
+        return float(sigma_ov), float(tail_ov)
+
     def _fit_step_params(self, blocks: List[SampleBlock], horizon_key: str, step: int) -> HorizonParams:
         step_blocks = [b for b in blocks if b.horizon_key == horizon_key and b.step == step]
         if not step_blocks:
@@ -532,6 +559,17 @@ class GaussianStepTracker(TrackerBase):
                 "regime_beta": [0.0, 0.15, 0.35, 0.60, 0.90],
             }
 
+        # Step-specific overrides for buckets that historically underperform.
+        if horizon_key == "1h" and step == 1800:
+            grids["sigma_multiplier"] = [0.65, 0.75, 0.85, 0.95, 1.05, 1.20]
+            grids["tail_weight"] = [0.02, 0.05, 0.08, 0.12, 0.16, 0.20]
+            grids["regime_beta"] = [0.0, 0.20, 0.45, 0.70, 1.00, 1.25]
+        if horizon_key == "24h" and step == 21600:
+            grids["sigma_multiplier"] = [0.45, 0.60, 0.75, 0.90, 1.05, 1.20, 1.40]
+            grids["horizon_slope"] = [0.0, 0.003, 0.008, 0.015, 0.025, 0.035]
+            grids["tail_weight"] = [0.01, 0.025, 0.045, 0.07, 0.10, 0.14, 0.20]
+            grids["tail_sigma_mult"] = [1.1, 1.4, 1.8, 2.3, 2.9, 3.7, 4.8]
+
         bounds = {
             "mean_shrinkage": (0.0, 0.90),
             "sigma_multiplier": (0.40, 2.20),
@@ -551,9 +589,13 @@ class GaussianStepTracker(TrackerBase):
             "tail_sigma_mult",
             "regime_beta",
         ]
+        if (horizon_key, step) == ("1h", 1800):
+            # Narrow search to reduce overfitting on this weak bucket.
+            fields = ["sigma_multiplier", "tail_weight", "regime_beta"]
+        n_coarse_passes = 3 if (horizon_key, step) == ("1h", 1800) else 5 if (horizon_key, step) == ("24h", 21600) else 3
 
         # Coordinate-descent sweep over all HorizonParams fields.
-        for _ in range(3):
+        for _ in range(n_coarse_passes):
             improved = False
             for field in fields:
                 field_best = best
@@ -617,6 +659,21 @@ class GaussianStepTracker(TrackerBase):
                     subset = [b for b in blocks if b.asset == asset and b.horizon_key == hk and b.step == step]
                     if not subset:
                         continue
+                    if hk == "1h" and step == 1800 and asset in {"SOL", "ETH"}:
+                        mult_grid = [0.75, 0.85, 0.95, 1.00, 1.05, 1.15, 1.30]
+                        tail_mult_grid = [0.70, 0.82, 0.92, 1.00, 1.08, 1.20, 1.35]
+                    elif hk == "1h" and step == 1800:
+                        mult_grid = [0.60, 0.75, 0.90, 1.05, 1.20, 1.40, 1.65]
+                        tail_mult_grid = [0.55, 0.75, 0.90, 1.00, 1.15, 1.35, 1.60]
+                    elif hk == "24h" and step == 21600:
+                        mult_grid = [0.45, 0.60, 0.75, 0.90, 1.05, 1.20, 1.45]
+                        tail_mult_grid = [0.55, 0.75, 0.90, 1.00, 1.15, 1.35, 1.60]
+                    elif hk == "24h":
+                        mult_grid = [0.50, 0.65, 0.80, 0.95, 1.10, 1.30]
+                        tail_mult_grid = [0.70, 0.85, 1.00, 1.20, 1.40]
+                    else:
+                        mult_grid = [0.70, 0.85, 1.00, 1.20, 1.40, 1.70]
+                        tail_mult_grid = [0.70, 0.85, 1.00, 1.20, 1.40]
 
                     best_mult = 1.0
                     best_tail_mult = 1.0
@@ -629,6 +686,9 @@ class GaussianStepTracker(TrackerBase):
                                 sigma_asset_mult=float(mult),
                                 tail_weight_mult=float(t_mult),
                             )
+                            if hk == "1h" and step == 1800 and asset in {"SOL", "ETH"}:
+                                reg = 0.03 * (np.log(max(float(mult), 1e-9)) ** 2 + np.log(max(float(t_mult), 1e-9)) ** 2)
+                                score += float(reg)
                             if score < best_score:
                                 best_score = score
                                 best_mult = float(mult)
@@ -644,6 +704,9 @@ class GaussianStepTracker(TrackerBase):
                                 sigma_asset_mult=float(mult),
                                 tail_weight_mult=float(t_mult),
                             )
+                            if hk == "1h" and step == 1800 and asset in {"SOL", "ETH"}:
+                                reg = 0.03 * (np.log(max(float(mult), 1e-9)) ** 2 + np.log(max(float(t_mult), 1e-9)) ** 2)
+                                score += float(reg)
                             if score < best_score:
                                 best_score = score
                                 best_mult = float(mult)
@@ -654,6 +717,80 @@ class GaussianStepTracker(TrackerBase):
 
         return sigma_result, tail_result
 
+    def _fit_target_bucket_overrides(
+        self,
+        blocks: List[SampleBlock],
+        params_by_step: Dict[str, Dict[int, HorizonParams]],
+        sigma_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
+        tail_by_asset_step: Dict[str, Dict[str, Dict[int, float]]],
+        step_sigma_repair: Dict[str, Dict[int, float]],
+        step_tail_repair: Dict[str, Dict[int, float]],
+    ) -> Tuple[Dict[str, Dict[str, Dict[int, float]]], Dict[str, Dict[str, Dict[int, float]]]]:
+        sigma_override: Dict[str, Dict[str, Dict[int, float]]] = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
+        }
+        tail_override: Dict[str, Dict[str, Dict[int, float]]] = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
+        }
+
+        sigma_adj_grid = [0.68, 0.78, 0.88, 0.96, 1.00, 1.06, 1.14, 1.24, 1.38]
+        tail_adj_grid = [0.55, 0.68, 0.80, 0.90, 1.00, 1.10, 1.25, 1.45, 1.70]
+
+        for asset, hk, step in TARGET_BUCKET_OVERRIDES:
+            subset = [b for b in blocks if b.asset == asset and b.horizon_key == hk and b.step == step]
+            if not subset:
+                continue
+
+            p = params_by_step[hk][step]
+            base_sigma = sigma_by_asset_step.get(asset, {}).get(hk, {}).get(step, 1.0) * step_sigma_repair.get(hk, {}).get(step, 1.0)
+            base_tail = tail_by_asset_step.get(asset, {}).get(hk, {}).get(step, 1.0) * step_tail_repair.get(hk, {}).get(step, 1.0)
+
+            best_sigma_adj = 1.0
+            best_tail_adj = 1.0
+            best_score = float("inf")
+            for s_adj in sigma_adj_grid:
+                for t_adj in tail_adj_grid:
+                    ratio_vals: List[np.ndarray] = []
+                    mean_vals: List[float] = []
+                    for b in subset:
+                        mu, sigma, tail_mu, tail_sigma, w_tail = self._predict_arrays(
+                            p,
+                            b,
+                            sigma_asset_mult=float(base_sigma * s_adj),
+                            tail_weight_mult=float(base_tail * t_adj),
+                        )
+                        crps_model = _mixture_crps(mu, sigma, tail_mu, tail_sigma, w_tail, b.y)
+                        mu_b = np.zeros_like(b.y)
+                        sigma_b = np.maximum(b.sigma_ref, 1e-6)
+                        tail_sigma_b = np.maximum(2.5 * sigma_b, 1e-6)
+                        crps_base = _mixture_crps(mu_b, sigma_b, mu_b, tail_sigma_b, 0.05, b.y)
+                        ratio = crps_model / np.maximum(crps_base, 1e-12)
+                        ratio_vals.append(ratio)
+                        mean_vals.append(float(np.mean(ratio)))
+
+                    ratios = np.concatenate(ratio_vals) if ratio_vals else np.array([1.0], dtype=np.float64)
+                    ratio_mean = float(np.mean(mean_vals)) if mean_vals else 1.0
+                    ratio_std = float(np.std(ratios))
+                    ratio_p80 = float(np.quantile(ratios, 0.80))
+
+                    # Robust objective:
+                    # - lower mean ratio
+                    # - penalize volatile ratio and upper-tail underperformance
+                    downside_penalty = max(0.0, ratio_p80 - 1.0)
+                    reg = 0.012 * (np.log(float(s_adj)) ** 2 + np.log(float(t_adj)) ** 2)
+                    score = ratio_mean + 0.20 * ratio_std + 0.55 * downside_penalty + float(reg)
+                    if score < best_score:
+                        best_score = score
+                        best_sigma_adj = float(s_adj)
+                        best_tail_adj = float(t_adj)
+
+            sigma_override[asset][hk][step] = best_sigma_adj
+            tail_override[asset][hk][step] = best_tail_adj
+
+        return sigma_override, tail_override
+
     def _fit_all_calibration(
         self,
     ) -> Tuple[
@@ -662,6 +799,8 @@ class GaussianStepTracker(TrackerBase):
         Dict[str, Dict[str, Dict[int, float]]],
         Dict[str, Dict[int, float]],
         Dict[str, Dict[int, float]],
+        Dict[str, Dict[str, Dict[int, float]]],
+        Dict[str, Dict[str, Dict[int, float]]],
         Optional[float],
     ]:
         blocks = self._collect_blocks()
@@ -678,8 +817,26 @@ class GaussianStepTracker(TrackerBase):
                 },
                 {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS},
                 {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS},
+                {
+                    asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+                    for asset in self.supported_assets
+                },
+                {
+                    asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+                    for asset in self.supported_assets
+                },
                 None,
             )
+
+        # Avoid stale state influence while fitting new calibration.
+        self.asset_step_sigma_override = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
+        }
+        self.asset_step_tail_override = {
+            asset: {hk: {step: 1.0 for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS}
+            for asset in self.supported_assets
+        }
 
         params_by_step = {
             hk: {step: self._fit_step_params(blocks, hk, step) for step in ROUND_STEPS[hk]} for hk in HORIZON_KEYS
@@ -699,6 +856,16 @@ class GaussianStepTracker(TrackerBase):
             step_sigma_repair,
             step_tail_repair,
         )
+        sigma_override, tail_override = self._fit_target_bucket_overrides(
+            blocks,
+            params_by_step,
+            sigma_by_asset_step,
+            tail_by_asset_step,
+            step_sigma_repair,
+            step_tail_repair,
+        )
+        self.asset_step_sigma_override = sigma_override
+        self.asset_step_tail_override = tail_override
 
         # Final global validation score: weighted mean CRPS (lower is better).
         weighted_scores = []
@@ -715,7 +882,16 @@ class GaussianStepTracker(TrackerBase):
             weight_sum += w
 
         score = (float(np.sum(weighted_scores)) / weight_sum) if weighted_scores and weight_sum > 0 else None
-        return params_by_step, sigma_by_asset_step, tail_by_asset_step, step_sigma_repair, step_tail_repair, score
+        return (
+            params_by_step,
+            sigma_by_asset_step,
+            tail_by_asset_step,
+            step_sigma_repair,
+            step_tail_repair,
+            sigma_override,
+            tail_override,
+            score,
+        )
 
     def _apply_pit_sigma_adjustment(
         self,
@@ -819,14 +995,23 @@ class GaussianStepTracker(TrackerBase):
         if self.last_calibration_at and (now - self.last_calibration_at) < self.refresh_interval:
             return
 
-        params, sigma_by_asset_step, tail_by_asset_step, step_sigma_repair, step_tail_repair, score = (
-            self._fit_all_calibration()
-        )
+        (
+            params,
+            sigma_by_asset_step,
+            tail_by_asset_step,
+            step_sigma_repair,
+            step_tail_repair,
+            sigma_override,
+            tail_override,
+            score,
+        ) = self._fit_all_calibration()
         self.params_by_step = params
         self.asset_step_sigma = sigma_by_asset_step
         self.asset_step_tail_weight = tail_by_asset_step
         self.step_sigma_repair = step_sigma_repair
         self.step_tail_repair = step_tail_repair
+        self.asset_step_sigma_override = sigma_override
+        self.asset_step_tail_override = tail_override
         self.last_calibration_score = score
         self.last_calibration_at = now
 
@@ -966,6 +1151,9 @@ class GaussianStepTracker(TrackerBase):
                 asset_sigma = float(np.clip(asset_sigma, 0.75, 1.35))
             tail_mult = self.asset_step_tail_weight.get(asset, {}).get(hk, {}).get(step, 1.0)
             tail_mult *= self.step_tail_repair.get(hk, {}).get(step, 1.0)
+            sigma_override, tail_override = self._bucket_override(asset, hk, step)
+            asset_sigma *= sigma_override
+            tail_mult *= tail_override
 
             mu_ref, sigma_ref, vol_ratio = self._estimate_live_stats(asset, step)
 

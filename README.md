@@ -127,3 +127,23 @@ crunch_synth
 If GARCH-LSTM models fail to load or predict:
 - BTC, SOL, ETH automatically fall back to Student-t model
 - Ensures robustness in production environment
+
+## Validation / Proxy Backtest
+
+Run offline validation for `DEFAULT_SUPPORTED_ASSETS` and export CSV + plots:
+
+```bash
+python3 backtest_validation.py --history-days 16 --eval-days 7 --out-dir artifacts/validation
+```
+
+Outputs:
+- `artifacts/validation/validation_detail.csv`
+- `artifacts/validation/validation_summary.csv`
+- `artifacts/validation/asset_crps.png`
+- `artifacts/validation/asset_crpss.png`
+- `artifacts/validation/asset_horizon_ratio_heatmap.png`
+
+Notes:
+- Metric is CRPS (lower is better).
+- `CRPSS = 1 - (model_crps / baseline_crps)` (higher is better).
+- This is a proxy backtest on recent rolling blocks used by calibration logic.
